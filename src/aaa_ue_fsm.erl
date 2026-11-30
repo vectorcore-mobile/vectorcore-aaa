@@ -396,6 +396,25 @@ swx_auth_scheme(sta) ->
 swx_auth_scheme(_) ->
         "EAP-AKA".
 
+%% SIP-Authorization in the SWx MAR (TS 29.273 clause 8.2.2.1, TS 29.229
+%% clause 6.3.15): absent for a normal authentication; for a re-synchronisation
+%% it is RAND || AUTS, where RAND is the one sent in the challenge the UE
+%% rejected and AUTS comes from the EAP-AKA(') Synchronization-Failure.
+swx_sip_authorization(Authorization, #ue_fsm_data{access_auth_tuple = Tuple, imsi = Imsi}) ->
+        case aaa_eap_aka:synchronization_failure_auts(Authorization) of
+        {ok, Auts} ->
+                case Tuple of
+                #epdg_auth_tuple{rand = Rand} when byte_size(Rand) =:= 16 ->
+                        lager:info("ue_fsm imsi=~p EAP-AKA Synchronization-Failure, "
+                                   "sending SWx MAR with RAND+AUTS for re-synchronisation~n", [Imsi]),
+                        {ok, <<Rand/binary, Auts/binary>>};
+                _ ->
+                        {error, no_auth_tuple}
+                end;
+        false ->
+                {ok, []}
+        end.
+
 swx_auth_context(sta) ->
         [aka_prime_network_name()];
 swx_auth_context(_) ->
@@ -662,14 +681,20 @@ state_new({call, From}, {rx_access_auth_request, AccessIf, AccessType, GatewayHo
                                   access_session_id = SessionId,
 	                                  access_auth_identity = AuthIdentity,
 	                                  access_auth_final = is_eap_aka_challenge_response(Authorization)},
-	        case aaa_diameter_swx:multimedia_auth_request(Data#ue_fsm_data.imsi, 1, 1,
-	                                                      swx_auth_scheme(AccessIf),
-	                                                      %% voxbee lab: SIP-Authorization only carries RAND+AUTS for a
-	                                                      %% resynchronisation (TS 29.273 clause 8.2.3.1), not the EAP identity.
-	                                                      PdpTypeNr, [],
-	                                                      swx_auth_context(AccessIf)) of
-	        ok -> {next_state, state_wait_swx_maa, Data1, [{reply,From,ok}]};
-	        {error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
+	        case swx_sip_authorization(Authorization, Data) of
+	        {ok, SipAuthorization} ->
+	                case aaa_diameter_swx:multimedia_auth_request(Data#ue_fsm_data.imsi, 1, 1,
+	                                                              swx_auth_scheme(AccessIf),
+	                                                              PdpTypeNr, SipAuthorization,
+	                                                              swx_auth_context(AccessIf)) of
+	                ok -> {next_state, state_wait_swx_maa, Data1, [{reply,From,ok}]};
+	                {error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
+	                end;
+	        {error, no_auth_tuple} ->
+	                lager:error("ue_fsm state_new: EAP-AKA Synchronization-Failure imsi=~p without a "
+	                            "previous challenge, cannot build RAND+AUTS for SWx re-synchronisation~n",
+	                            [Data#ue_fsm_data.imsi]),
+	                {keep_state, Data1, [{reply,From,{error, 5003}}]} %% DIAMETER_AUTHORIZATION_REJECTED
 	        end
 	        end;
 
@@ -1008,6 +1033,29 @@ eap_aka_challenge_response_payload() ->
         <<?EAP_CODE_RESPONSE, 7, 12:16/integer-big,
           ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_CHALLENGE, 0:16,
           3, 1, 0:16/integer-big>>.
+
+eap_aka_sync_failure_payload(Auts) ->
+        <<?EAP_CODE_RESPONSE, 9, 24:16/integer-big,
+          ?EAP_TYPE_AKA, 4, 0:16,
+          4, 4, Auts/binary>>.
+
+swx_sip_authorization_empty_for_new_authentication_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580", access_auth_tuple = auth_tuple()},
+        ?assertEqual({ok, []}, swx_sip_authorization(eap_response_identity_payload(), Data)),
+        ?assertEqual({ok, []}, swx_sip_authorization([], #ue_fsm_data{imsi = "311435300070580"})).
+
+swx_sip_authorization_is_rand_and_auts_on_sync_failure_test() ->
+        Auts = <<16#A1A2A3A4A5A6A7A8A9AAABACADAE:112>>,
+        Data = #ue_fsm_data{imsi = "311435300070580", access_auth_tuple = auth_tuple()},
+        {ok, SipAuthorization} = swx_sip_authorization(eap_aka_sync_failure_payload(Auts), Data),
+        ?assertEqual(30, byte_size(SipAuthorization)),
+        ?assertEqual(<<1:128, Auts/binary>>, SipAuthorization).
+
+swx_sip_authorization_rejects_sync_failure_without_challenge_test() ->
+        Auts = <<0:112>>,
+        Data = #ue_fsm_data{imsi = "311435300070580"},
+        ?assertEqual({error, no_auth_tuple},
+                     swx_sip_authorization(eap_aka_sync_failure_payload(Auts), Data)).
 
 auth_tuple() ->
         #epdg_auth_tuple{rand = <<1:128>>,

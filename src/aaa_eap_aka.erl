@@ -9,7 +9,8 @@
 -export([challenge/3, challenge/4, identity_request/1, identity_request/2,
 	 response_identity/1, terminal_failure/1, verify_challenge_response/3,
 	 verify_challenge_response/4, verify_challenge_response_details/4,
-	 notification_response_details/1, aka_prime_network_name/0]).
+	 notification_response_details/1, aka_prime_network_name/0,
+	 synchronization_failure_auts/1]).
 
 -define(EAP_CODE_REQUEST, 1).
 -define(EAP_CODE_RESPONSE, 2).
@@ -17,11 +18,14 @@
 -define(EAP_TYPE_AKA_PRIME, 50).
 -define(EAP_AKA_SUBTYPE_CHALLENGE, 1).
 -define(EAP_AKA_SUBTYPE_AUTHENTICATION_REJECT, 2).
+-define(EAP_AKA_SUBTYPE_SYNCHRONIZATION_FAILURE, 4).
 -define(EAP_AKA_SUBTYPE_IDENTITY, 5).
 -define(EAP_AKA_SUBTYPE_CLIENT_ERROR, 14).
 -define(EAP_AKA_AT_RAND, 1).
 -define(EAP_AKA_AT_AUTN, 2).
 -define(EAP_AKA_AT_RES, 3).
+-define(EAP_AKA_AT_AUTS, 4).
+-define(EAP_AKA_AUTS_LEN, 14).
 -define(EAP_AKA_AT_MAC, 11).
 -define(EAP_AKA_AT_PERMANENT_ID_REQ, 10).
 -define(EAP_AKA_AT_IDENTITY, 14).
@@ -72,6 +76,26 @@ terminal_failure(<<?EAP_CODE_RESPONSE, _EapId, Len:16/integer-big,
 		(Subtype =:= ?EAP_AKA_SUBTYPE_AUTHENTICATION_REJECT orelse
 		 Subtype =:= ?EAP_AKA_SUBTYPE_CLIENT_ERROR);
 terminal_failure(_) ->
+	false.
+
+%% RFC 4187 section 9.6 / RFC 5448: an EAP-AKA or EAP-AKA'
+%% Synchronization-Failure response carries the 14 byte AUTS in AT_AUTS
+%% (RFC 4187 section 10.9). Returns {ok, AUTS} for such a packet and false
+%% for anything else, including a Synchronization-Failure without a valid AT_AUTS.
+synchronization_failure_auts(<<?EAP_CODE_RESPONSE, _EapId, Len:16/integer-big,
+			       EapType, ?EAP_AKA_SUBTYPE_SYNCHRONIZATION_FAILURE,
+			       _Reserved:16, Attrs0/binary>> = Payload)
+		when Len >= 8, Len =< byte_size(Payload) ->
+	case is_aka_type(EapType) of
+	true ->
+		case decode_auts_attr(binary:part(Attrs0, 0, Len - 8)) of
+		undefined -> false;
+		Auts -> {ok, Auts}
+		end;
+	false ->
+		false
+	end;
+synchronization_failure_auts(_) ->
 	false.
 
 notification_response_details(<<?EAP_CODE_RESPONSE, EapId, Len:16/integer-big,
@@ -300,6 +324,17 @@ decode_res_attr(<<_Type, AttrLen, _/binary>> = Attrs) when AttrLen > 0 ->
 	false -> undefined
 	end;
 decode_res_attr(_) ->
+	undefined.
+
+decode_auts_attr(<<?EAP_AKA_AT_AUTS, 4, Auts:?EAP_AKA_AUTS_LEN/binary, _Rest/binary>>) ->
+	Auts;
+decode_auts_attr(<<_Type, AttrLen, _/binary>> = Attrs) when AttrLen > 0 ->
+	Bytes = AttrLen * 4,
+	case byte_size(Attrs) >= Bytes of
+	true -> decode_auts_attr(binary:part(Attrs, Bytes, byte_size(Attrs) - Bytes));
+	false -> undefined
+	end;
+decode_auts_attr(_) ->
 	undefined.
 
 decode_notification_attr(<<?EAP_AKA_AT_NOTIFICATION, AttrLen, Value:16/integer-big,
@@ -634,6 +669,40 @@ terminal_failure_ignores_synchronization_failure_test() ->
 		   ?EAP_TYPE_AKA, 4, 0:16,
 		   4, 2, 0:16, 0:32>>,
 	?assertNot(terminal_failure(Packet)).
+
+synchronization_failure_auts_extracts_at_auts_test() ->
+	Auts = <<16#A1, 16#A2, 16#A3, 16#A4, 16#A5, 16#A6, 16#A7,
+		 16#A8, 16#A9, 16#AA, 16#AB, 16#AC, 16#AD, 16#AE>>,
+	AkaPacket = <<?EAP_CODE_RESPONSE, 9, 24:16/integer-big,
+		      ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_SYNCHRONIZATION_FAILURE, 0:16,
+		      ?EAP_AKA_AT_AUTS, 4, Auts/binary>>,
+	?assertEqual({ok, Auts}, synchronization_failure_auts(AkaPacket)),
+	%% EAP-AKA' (RFC 5448) uses the same subtype; AT_KDF may precede AT_AUTS.
+	AkaPrimePacket = <<?EAP_CODE_RESPONSE, 9, 28:16/integer-big,
+			   ?EAP_TYPE_AKA_PRIME, ?EAP_AKA_SUBTYPE_SYNCHRONIZATION_FAILURE, 0:16,
+			   ?EAP_AKA_AT_KDF, 1, ?EAP_AKA_PRIME_KDF_CK_IK:16,
+			   ?EAP_AKA_AT_AUTS, 4, Auts/binary>>,
+	?assertEqual({ok, Auts}, synchronization_failure_auts(AkaPrimePacket)).
+
+synchronization_failure_auts_rejects_other_packets_test() ->
+	%% Synchronization-Failure without a well-formed AT_AUTS
+	?assertNot(synchronization_failure_auts(
+		     <<?EAP_CODE_RESPONSE, 23, 16:16/integer-big,
+		       ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_SYNCHRONIZATION_FAILURE, 0:16,
+		       ?EAP_AKA_AT_AUTS, 2, 0:16, 0:32>>)),
+	%% Truncated: EAP length claims more than was received
+	?assertNot(synchronization_failure_auts(
+		     <<?EAP_CODE_RESPONSE, 9, 24:16/integer-big,
+		       ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_SYNCHRONIZATION_FAILURE, 0:16,
+		       ?EAP_AKA_AT_AUTS, 4, 0:64>>)),
+	%% EAP-Response/Identity and challenge responses are not resync requests
+	?assertNot(synchronization_failure_auts(<<2, 1, 20:16/integer-big, 1, "311435300070580">>)),
+	?assertNot(synchronization_failure_auts(
+		     <<?EAP_CODE_RESPONSE, 7, 12:16/integer-big,
+		       ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_CHALLENGE, 0:16,
+		       ?EAP_AKA_AT_RES, 1, 0:16>>)),
+	?assertNot(synchronization_failure_auts(undefined)),
+	?assertNot(synchronization_failure_auts([])).
 
 identity_request_asks_for_permanent_identity_test() ->
 	?assertEqual(<<?EAP_CODE_REQUEST, 7, 12:16/integer-big,

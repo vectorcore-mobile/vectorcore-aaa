@@ -139,7 +139,9 @@ server_assignment_request(IMSI, Type, APN, AgentInfoOpt) ->
     gen_server:call(?SERVER,
                           {sar, {IMSI, Type, APN, AgentInfoOpt}}).
 
-% TODO Sync failure
+% AuthorizationOpt becomes SIP-Authorization: [] for a normal authentication,
+% RAND || AUTS (30 bytes) for a re-synchronisation (TS 29.273 clause 8.2.2.1);
+% see aaa_ue_fsm:swx_sip_authorization/2.
 
 handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt}}, {Pid, _Tag} = _From, State) ->
     SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, origin_host, ?ENV_DEFAULT_ORIG_HOST)),
