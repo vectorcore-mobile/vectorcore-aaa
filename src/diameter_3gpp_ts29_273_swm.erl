@@ -254,6 +254,7 @@
          'EAP-Payload',
          'Destination-Host' = [],
          'User-Name' = [],
+         'RAT-Type' = [],
          'Service-Selection' = [],
          'UE-Local-IP-Address' = [],
          'AN-Trusted' = [],
@@ -283,6 +284,7 @@
          'Auth-Request-Type',
          'Destination-Host' = [],
          'User-Name' = [],
+         'RAT-Type' = [],
          'Service-Selection' = [],
          'MIP6-Agent-Info' = [],
          'MIP6-Feature-Vector' = [],
@@ -4218,6 +4220,7 @@ avp_arity('DER') ->
      {'EAP-Payload', 1},
      {'Destination-Host', {0, 1}},
      {'User-Name', {0, 1}},
+     {'RAT-Type', {0, 1}},
      {'Service-Selection', {0, 1}},
      {'UE-Local-IP-Address', {0, 1}},
      {'AN-Trusted', {0, 1}},
@@ -4245,6 +4248,7 @@ avp_arity('AAR') ->
      {'Auth-Request-Type', 1},
      {'Destination-Host', {0, 1}},
      {'User-Name', {0, 1}},
+     {'RAT-Type', {0, 1}},
      {'Service-Selection', {0, 1}},
      {'MIP6-Agent-Info', {0, 1}},
      {'MIP6-Feature-Vector', {0, 1}},
@@ -5765,6 +5769,7 @@ avp_arity('DER', 'Auth-Request-Type') -> 1;
 avp_arity('DER', 'EAP-Payload') -> 1;
 avp_arity('DER', 'Destination-Host') -> {0, 1};
 avp_arity('DER', 'User-Name') -> {0, 1};
+avp_arity('DER', 'RAT-Type') -> {0, 1};
 avp_arity('DER', 'Service-Selection') -> {0, 1};
 avp_arity('DER', 'UE-Local-IP-Address') -> {0, 1};
 avp_arity('DER', 'AN-Trusted') -> {0, 1};
@@ -5790,6 +5795,7 @@ avp_arity('AAR', 'Destination-Realm') -> 1;
 avp_arity('AAR', 'Auth-Request-Type') -> 1;
 avp_arity('AAR', 'Destination-Host') -> {0, 1};
 avp_arity('AAR', 'User-Name') -> {0, 1};
+avp_arity('AAR', 'RAT-Type') -> {0, 1};
 avp_arity('AAR', 'Service-Selection') -> {0, 1};
 avp_arity('AAR', 'MIP6-Agent-Info') -> {0, 1};
 avp_arity('AAR', 'MIP6-Feature-Vector') -> {0, 1};
@@ -20624,6 +20630,7 @@ dict() ->
          {"EAP-Payload"},
          ["Destination-Host"],
          ["User-Name"],
+         ["RAT-Type"],
          ["Service-Selection"],
          ["UE-Local-IP-Address"],
          ["AN-Trusted"],
@@ -20657,6 +20664,7 @@ dict() ->
          {"Auth-Request-Type"},
          ["Destination-Host"],
          ["User-Name"],
+         ["RAT-Type"],
          ["Service-Selection"],
          ["MIP6-Agent-Info"],
          ["MIP6-Feature-Vector"],

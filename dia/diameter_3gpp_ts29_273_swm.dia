@@ -40,6 +40,7 @@ DER ::= < Diameter Header: 268, REQ, PXY >
         { EAP-Payload }
         [ Destination-Host ]
         [ User-Name ]
+        [ RAT-Type ]
         [ Service-Selection ]
         [ UE-Local-IP-Address ]
         [ AN-Trusted ]
@@ -71,6 +72,7 @@ AAR ::= < Diameter Header: 265, REQ, PXY >
         { Auth-Request-Type }
         [ Destination-Host ]
         [ User-Name ]
+        [ RAT-Type ]
         [ Service-Selection ]
         [ MIP6-Agent-Info ]
         [ MIP6-Feature-Vector ]

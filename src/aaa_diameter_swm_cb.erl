@@ -515,6 +515,36 @@ service_selection(_) ->
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
+swm_der_accepts_mandatory_vendor_specific_rat_type_test() ->
+	DER = #'DER'{'Session-Id' = <<"rat-type-test">>,
+		     'Auth-Application-Id' = ?DIAMETER_APP_ID_SWm,
+		     'Origin-Host' = <<"epdg.local">>,
+		     'Origin-Realm' = <<"local">>,
+		     'Destination-Realm' = <<"local">>,
+		     'Auth-Request-Type' = 3,
+		     'EAP-Payload' = <<2, 1, 0, 5, 1>>,
+		     'User-Name' = [<<"311435300070580">>],
+		     'RAT-Type' = [0]},
+	Header = #diameter_header{version = 1,
+				  hop_by_hop_id = 16#01020304,
+				  end_to_end_id = 16#05060708},
+	#diameter_packet{bin = Encoded} =
+		diameter_codec:encode(diameter_3gpp_ts29_273_swm,
+				      #diameter_packet{header = Header, msg = DER}),
+	RatTypeV = <<1032:32, 16#80, 16:24, 10415:32, 0:32>>,
+	RatTypeMV = <<1032:32, 16#C0, 16:24, 10415:32, 0:32>>,
+	?assertNotEqual(nomatch, binary:match(Encoded, RatTypeV)),
+	Wire = binary:replace(Encoded, RatTypeV, RatTypeMV),
+	#diameter_packet{msg = Decoded, errors = Errors, avps = Avps} =
+		diameter_codec:decode(diameter_3gpp_ts29_273_swm, Wire),
+	?assertEqual([], Errors),
+	?assertEqual([0], Decoded#'DER'.'RAT-Type'),
+	?assertMatch([#diameter_avp{code = 1032,
+				   vendor_id = 10415,
+				   is_mandatory = true,
+				   value = 0}],
+		     [Avp || #diameter_avp{code = 1032} = Avp <- Avps]).
+
 dea_success_includes_eap_master_session_key_test() ->
 	MSK = <<1:512>>,
 	DEA = dea_response("session", ?DIAMETER_APP_ID_SWm, 1,
