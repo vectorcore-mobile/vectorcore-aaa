@@ -1074,7 +1074,12 @@ handle_pgw_update_saa({error, _SAType, SwxDiaRC}, #ue_fsm_data{s6b_pending = {Se
 %% (e.g. DIAMETER_UNABLE_TO_COMPLY, also used when the HSS does not answer) is
 %% already a base Diameter code and is passed on. A 3GPP Experimental-Result
 %% (IDENTITY_NOT_REGISTERED, USER_UNKNOWN, ...) has no meaning as a base code
-%% and becomes DIAMETER_AUTHORIZATION_REJECTED.
+%% and becomes DIAMETER_AUTHORIZATION_REJECTED. When another AAA server is
+%% registered for the user (IDENTITY_ALREADY_REGISTERED with
+%% 3GPP-AAA-Server-Name), the PGW is redirected to it with
+%% DIAMETER_REDIRECT_INDICATION (TS 29.273 9.1.2.2.3).
+s6b_dia_rc_from_swx_error(#epdg_dia_rc{aaa_server_name = Name}) when Name =/= undefined ->
+        #epdg_dia_rc{result_code = 3006, aaa_server_name = Name}; %% DIAMETER_REDIRECT_INDICATION
 s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined, result_code = RC}) ->
         #epdg_dia_rc{result_code = RC};
 s6b_dia_rc_from_swx_error(#epdg_dia_rc{}) ->
@@ -1459,6 +1464,10 @@ pgw_update_failure_maps_swx_code_to_s6b_result_code_test() ->
                                                                       result_code = ERC}))
           end,
           [5001, 5003, 5005, 5450]),
+        %% IDENTITY_ALREADY_REGISTERED with the AAA on record -> redirect
+        ?assertEqual(#epdg_dia_rc{result_code = 3006, aaa_server_name = <<"aaa2.localdomain">>},
+                     s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+                                                            aaa_server_name = <<"aaa2.localdomain">>})),
         %% base Result-Code is passed on (UNABLE_TO_COMPLY, also used for no answer)
         ?assertEqual(#epdg_dia_rc{result_code = 5012},
                      s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined,
@@ -1638,6 +1647,17 @@ s6b_str_in_state_new_releases_known_session_test() ->
         ?assertEqual(#{"s6b;2" => internet_session()}, Data1#ue_fsm_data.s6b_sessions),
         ?assertEqual({keep_state, Data1, [{reply, From, {error, #epdg_dia_rc{result_code = 5002}}}]},
                      state_new({call, From}, {rx_s6b_str, "s6b;1"}, Data1)).
+
+pgw_update_already_registered_redirects_pgw_test() ->
+        Data = pgw_update_pending_data(),
+        From = {self(), make_ref()},
+        SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+                                aaa_server_name = <<"aaa2.localdomain">>},
+        {next_state, state_authenticated, Data1, _} =
+                state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {error, 13, SwxDiaRC}}, Data),
+        ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
+        ?assertMatch(#epdg_dia_rc{result_code = 3006, aaa_server_name = <<"aaa2.localdomain">>},
+                     expect_s6b_aaa()).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},

@@ -39,6 +39,7 @@
 
 -include_lib("diameter/include/diameter.hrl").
 -include_lib("diameter_3gpp_ts29_273_s6b.hrl").
+-include_lib("diameter/include/diameter_gen_base_rfc6733.hrl").
 
 -include("conv.hrl").
 
@@ -48,6 +49,7 @@
 
 -define(UNEXPECTED, erlang:error({unexpected, ?MODULE, ?LINE})).
 -define(DIAMETER_SUCCESS, 2001).
+-define(DIAMETER_REDIRECT_INDICATION, 3006).
 -define(DIAMETER_AUTHORIZATION_REJECTED, 5003).
 -define(DIAMETER_USER_UNKNOWN, 5030).
 -define(DIAMETER_UNABLE_TO_COMPLY, 5012).
@@ -158,14 +160,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
         lager:error("S6b AAR has non-ignorable Diameter validation errors: ~p~n", [Errors]),
         #epdg_dia_rc{result_code = ?DIAMETER_UNABLE_TO_COMPLY}
     end,
-    AuthzFields = s6b_aaa_authz_fields(DiaRC, Apn),
-    Resp0 = #'AAA'{'Session-Id'= SessionId,
-                  'Auth-Application-Id' = AuthAppId,
-                  'Auth-Request-Type' = AuthReqType,
-                  'Result-Code' = DiaRC#epdg_dia_rc.result_code,
-                  'Origin-Host' = OH,
-                  'Origin-Realm' = OR},
-    Resp = apply_s6b_aaa_authz_fields(Resp0, AuthzFields),
+    Resp = s6b_aaa_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, Apn, DiaRC),
     lager:info("S6b Tx to ~p: ~p~n", [Caps, Resp]),
     {reply, Resp};
 
@@ -258,6 +253,40 @@ handle_answer(#diameter_packet{msg = Msg, errors = []}, _Request, _SvcName, Peer
 %% Internal helpers
 %% ------------------------------------------------------------------
 
+s6b_aaa_response(SessionId, _AuthAppId, _AuthReqType, OH, OR, NAI, _Apn,
+                 #epdg_dia_rc{aaa_server_name = AAAServerName})
+  when AAAServerName =/= undefined ->
+    s6b_redirect(SessionId, OH, OR, NAI, AAAServerName);
+s6b_aaa_response(SessionId, AuthAppId, AuthReqType, OH, OR, _NAI, Apn, DiaRC) ->
+    AuthzFields = s6b_aaa_authz_fields(DiaRC, Apn),
+    Resp0 = #'AAA'{'Session-Id'= SessionId,
+                  'Auth-Application-Id' = AuthAppId,
+                  'Auth-Request-Type' = AuthReqType,
+                  'Result-Code' = DiaRC#epdg_dia_rc.result_code,
+                  'Origin-Host' = OH,
+                  'Origin-Realm' = OR},
+    apply_s6b_aaa_authz_fields(Resp0, AuthzFields).
+
+%% Another AAA server is registered for the user in the HSS: redirect the PGW
+%% to it (TS 29.273 9.1.2.2.3): DIAMETER_REDIRECT_INDICATION with Redirect-Host
+%% set to the AAA named in the SWx 3GPP-AAA-Server-Name. A 3xxx answer sets the
+%% E-bit and then follows the answer-message format, not the AAA one
+%% (RFC 6733 7.1.3, 7.2); Redirect-Host goes in its * [ AVP ] (6.1.7).
+%% diameter encodes this record with the base dictionary and sets the E-bit.
+s6b_redirect(SessionId, OH, OR, NAI, AAAServerName) ->
+    lager:error("S6b AAA redirect nai=~p: another AAA server is registered for the user in the HSS, "
+                "redirect_host=~p~n", [NAI, AAAServerName]),
+    #'diameter_base_answer-message'{'Session-Id' = [SessionId],
+                                    'Origin-Host' = OH,
+                                    'Origin-Realm' = OR,
+                                    'Result-Code' = ?DIAMETER_REDIRECT_INDICATION,
+                                    'AVP' = [#diameter_avp{name = 'Redirect-Host',
+                                                           value = redirect_host_uri(AAAServerName)}]}.
+
+%% Redirect-Host is a DiameterURI, 3GPP-AAA-Server-Name a DiameterIdentity.
+redirect_host_uri(AAAServerName) ->
+    iolist_to_binary(["aaa://", AAAServerName]).
+
 acceptable_request_errors(Errors) ->
     lists:all(fun acceptable_request_error/1, Errors).
 
@@ -339,3 +368,46 @@ normalize_imsi(Imsi) ->
 
 is_digit(Char) ->
     Char >= $0 andalso Char =< $9.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+s6b_aaa_redirects_to_aaa_on_record_test() ->
+    DiaRC = #epdg_dia_rc{result_code = ?DIAMETER_REDIRECT_INDICATION,
+                         aaa_server_name = <<"aaa2.localdomain">>},
+    ?assertMatch(#'diameter_base_answer-message'{'Session-Id' = [<<"s6b;1">>],
+                                                 'Result-Code' = ?DIAMETER_REDIRECT_INDICATION,
+                                                 'AVP' = [#diameter_avp{name = 'Redirect-Host',
+                                                                        value = <<"aaa://aaa2.localdomain">>}]},
+                 s6b_aaa_response(<<"s6b;1">>, 16777999, 2, <<"aaa.local">>, <<"local">>,
+                                  "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "ims", DiaRC)).
+
+s6b_aaa_redirect_encodes_as_answer_message_with_e_bit_test() ->
+    DiaRC = #epdg_dia_rc{result_code = ?DIAMETER_REDIRECT_INDICATION,
+                         aaa_server_name = <<"aaa2.localdomain">>},
+    Ans = s6b_aaa_response(<<"s6b;1">>, 16777999, 2, <<"aaa.local">>, <<"local">>,
+                           "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "ims", DiaRC),
+    AppId = diameter_3gpp_ts29_273_s6b:id(),
+    Hdr = #diameter_header{version = 1, cmd_code = 265, application_id = AppId,
+                           hop_by_hop_id = 1, end_to_end_id = 2,
+                           is_request = false, is_proxiable = true},
+    #diameter_packet{bin = <<1, _Len:24, Flags, 265:24, _/binary>> = Bin} =
+        diameter_codec:encode(diameter_gen_base_rfc6733, #{rfc => 6733, ordered_encode => false},
+                              #diameter_packet{header = Hdr, msg = Ans}),
+    ?assertEqual(16#20, Flags band 16#20),
+    #diameter_packet{msg = Decoded, errors = []} =
+        diameter_codec:decode({diameter_gen_base_rfc6733, diameter_3gpp_ts29_273_s6b},
+                              #{decode_format => record, string_decode => false,
+                                strict_mbit => false, rfc => 6733}, Bin),
+    #'diameter_base_answer-message'{'Result-Code' = ResultCode, 'AVP' = Avps} = Decoded,
+    ?assertEqual(?DIAMETER_REDIRECT_INDICATION, ResultCode),
+    ?assertEqual([<<"aaa://aaa2.localdomain">>],
+                 [Data || #diameter_avp{code = 292, data = Data} <- Avps]).
+
+s6b_aaa_failure_without_aaa_on_record_is_an_aaa_test() ->
+    ?assertMatch(#'AAA'{'Result-Code' = 5003},
+                 s6b_aaa_response(<<"s6b;1">>, 16777999, 2, <<"aaa.local">>, <<"local">>,
+                                  "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "ims",
+                                  #epdg_dia_rc{result_code = 5003})).
+
+-endif.
