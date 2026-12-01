@@ -981,14 +981,14 @@ state_authenticated({call, _From}, {rx_access_auth_request, AccessIf, AccessType
 
 state_authenticated({call, From}, {rx_swx_ppr, N3UAopt}, Data) ->
         Data1 = store_ppr_user_data(N3UAopt, Data),
-        handle_swx_ppr_authenticated(Data1),
+        handle_swx_ppr_authenticated(Data, Data1),
         {keep_state, Data1, [{reply,From,ok}]};
 
 %% PPR received while an SWx answer was pending (already answered then).
 state_authenticated(internal, {rx_swx_ppr, N3UAopt}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_swx_ppr (deferred), ~p~n", [Data]),
         Data1 = store_ppr_user_data(N3UAopt, Data),
-        handle_swx_ppr_authenticated(Data1),
+        handle_swx_ppr_authenticated(Data, Data1),
         {keep_state, Data1};
 
 state_authenticated({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
@@ -1131,16 +1131,60 @@ store_ppr_user_data(N3UAopt, Data) ->
                    "non_3gpp_user_data=~p~n", [Data#ue_fsm_data.imsi, N3UAopt]),
         Data.
 
-handle_swx_ppr_authenticated(Data) ->
-        %% 3GPP TS 29.273 8.1.2.3.3:
-        %% After a successful user profile download, the 3GPP AAA Server shall
-        %% initiate re-authentication procedure as described
-        %% in clause 7.2.2.4
-        tx_access_reauth_request(Data),
-        aaa_diameter_s6b:tx_reauth_request(Data#ue_fsm_data.nai),
-        %% Following a successful download of subscription and equipment trace data, the 3GPP AAA Server shall forward the
-        %% trace data by initiating reauthorization towards all PDN GWs that have an active authorization session.
+%% TS 29.273 8.1.2.3.3, after the profile from a PPR has been stored:
+%% - the access network is re-authorized (7.2.2.4) only for sessions whose
+%%   APN configuration changed (e.g. a new or removed MIP6-Agent-Info);
+%% - the PDN GWs with an active authorization session are re-authorized only
+%%   to forward changed trace data.
+handle_swx_ppr_authenticated(OldData, NewData) ->
+        OldN3UA = stored_user_data(OldData),
+        NewN3UA = stored_user_data(NewData),
+        ChangedApns = [Apn || Apn <- active_apns(NewData),
+                              apn_config_for(Apn, OldN3UA) =/= apn_config_for(Apn, NewN3UA)],
+        case {NewData#ue_fsm_data.access_sess_active, ChangedApns} of
+        {true, [_ | _]} ->
+                lager:info("ue_fsm imsi=~p: SWx PPR changed the APN configuration of active APNs ~p, "
+                           "re-authorizing the access session~n", [NewData#ue_fsm_data.imsi, ChangedApns]),
+                tx_access_reauth_request(NewData);
+        _ ->
+                lager:info("ue_fsm imsi=~p: SWx PPR did not change the APN configuration of an active "
+                           "access session, no access re-authorization~n", [NewData#ue_fsm_data.imsi])
+        end,
+        case {pgw_sess_active(NewData), trace_info(OldN3UA) =/= trace_info(NewN3UA)} of
+        {true, true} ->
+                lager:info("ue_fsm imsi=~p: SWx PPR changed the trace data, re-authorizing the PGW sessions~n",
+                           [NewData#ue_fsm_data.imsi]),
+                aaa_diameter_s6b:tx_reauth_request(NewData#ue_fsm_data.nai);
+        _ ->
+                ok
+        end,
         ok.
+
+stored_user_data(#ue_fsm_data{s6b_authz = Authz}) ->
+        maps:get(non_3gpp_user_data, Authz, []).
+
+%% APNs in use: the access APN while the access session is up, and the APN of
+%% every S6b session (PDN connection).
+active_apns(#ue_fsm_data{apn = AccessApn, access_sess_active = AccessActive,
+                         s6b_sessions = Sessions}) ->
+        Access = [AccessApn || AccessActive, AccessApn =/= undefined],
+        lists:usort(Access ++ [maps:get(apn, Session) || Session <- maps:values(Sessions)]).
+
+%% The APN-Configuration that applies to Apn: its own, else the wildcard one.
+apn_config_for(Apn, N3UA) ->
+        ApnConfigs = apn_configurations(N3UA),
+        case [C || #'APN-Configuration'{'Service-Selection' = S} = C <- ApnConfigs, same_apn(S, Apn)] of
+        [Config | _] ->
+                Config;
+        [] ->
+                case [C || #'APN-Configuration'{'Service-Selection' = S} = C <- ApnConfigs, same_apn(S, "*")] of
+                [Wildcard | _] -> Wildcard;
+                [] -> none
+                end
+        end.
+
+trace_info([#'Non-3GPP-User-Data'{'Trace-Info' = TraceInfo} | _]) -> TraceInfo;
+trace_info(_) -> [].
 
 %% Events received while an SWx request (MAR/SAR) is outstanding. The FSM
 %% handles one SWx transaction at a time, so requests that would change the
@@ -1796,6 +1840,80 @@ ppr_without_apn_configuration_keeps_stored_profile_test() ->
                   ?assertEqual(Data, store_ppr_user_data(N3UAopt, Data))
           end,
           [[], [#'Non-3GPP-User-Data'{}], [#'Non-3GPP-User-Data'{'Session-Timeout' = [3600]}]]).
+
+%% PPR re-authorization: SWm RAR via aaa_diameter_swm, S6b RAR via aaa_diameter_s6b.
+with_fake_reauth_servers(Fun) ->
+        with_fake_swm(fun() -> with_fake_server(aaa_diameter_s6b, s6b_call, Fun) end).
+
+expect_s6b_call() ->
+        receive
+        {s6b_call, Req} -> Req
+        after 200 -> no_s6b_call
+        end.
+
+ppr_data(N3UA) ->
+        (authenticated_data())#ue_fsm_data{apn = "ims",
+                                           nai = "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+                                           s6b_authz = #{non_3gpp_user_data => N3UA}}.
+
+ims_config(AgentInfo) ->
+        #'APN-Configuration'{'Context-Identifier' = 1, 'PDN-Type' = 0,
+                             'Service-Selection' = "ims", 'MIP6-Agent-Info' = AgentInfo}.
+
+internet_config(Ambr) ->
+        #'APN-Configuration'{'Context-Identifier' = 2, 'PDN-Type' = 0,
+                             'Service-Selection' = "internet", 'AMBR' = Ambr}.
+
+n3ua(ApnConfigs) -> n3ua(ApnConfigs, []).
+n3ua(ApnConfigs, TraceInfo) ->
+        [#'Non-3GPP-User-Data'{'APN-Configuration' = ApnConfigs, 'Trace-Info' = TraceInfo}].
+
+ppr_reauth(OldN3UA, PprN3UA) ->
+        ppr_reauth(ppr_data(OldN3UA), OldN3UA, PprN3UA).
+ppr_reauth(Data, _OldN3UA, PprN3UA) ->
+        with_fake_reauth_servers(fun() ->
+                From = {self(), make_ref()},
+                {keep_state, _, [{reply, From, ok}]} =
+                        state_authenticated({call, From}, {rx_swx_ppr, PprN3UA}, Data),
+                {expect_swm_call(), expect_s6b_call()}
+        end).
+
+ppr_changing_active_apn_reauthorizes_access_only_test() ->
+        %% e.g. the HSS learnt the ims PGW from an S6a NOR
+        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+                     ppr_reauth(n3ua([ims_config([])]), n3ua([ims_config(pgw_agent_info())]))),
+        %% e.g. the PGW identity was deleted on the HSS (OAM)
+        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+                     ppr_reauth(n3ua([ims_config(pgw_agent_info())]), n3ua([ims_config([])]))).
+
+ppr_with_unchanged_profile_does_not_reauthorize_test() ->
+        N3UA = n3ua([ims_config(pgw_agent_info())]),
+        ?assertEqual({no_swm_call, no_s6b_call}, ppr_reauth(N3UA, N3UA)).
+
+ppr_changing_inactive_apn_does_not_reauthorize_test() ->
+        Old = n3ua([ims_config([]), internet_config([])]),
+        New = n3ua([ims_config([]), internet_config([#'AMBR'{'Max-Requested-Bandwidth-UL' = 1,
+                                                            'Max-Requested-Bandwidth-DL' = 2}])]),
+        ?assertEqual({no_swm_call, no_s6b_call}, ppr_reauth(Old, New)).
+
+ppr_changing_s6b_session_apn_reauthorizes_access_test() ->
+        %% internet is used by an S6b session, not as the access APN
+        Old = n3ua([ims_config([]), internet_config([])]),
+        New = n3ua([ims_config([]), internet_config([#'AMBR'{'Max-Requested-Bandwidth-UL' = 1,
+                                                            'Max-Requested-Bandwidth-DL' = 2}])]),
+        Data = (ppr_data(Old))#ue_fsm_data{s6b_sessions = #{"s6b;2" => internet_session()}},
+        ?assertEqual({{rar, "311435300070580"}, no_s6b_call}, ppr_reauth(Data, Old, New)).
+
+ppr_changing_trace_data_reauthorizes_pgw_sessions_test() ->
+        Old = n3ua([ims_config([])]),
+        New = n3ua([ims_config([])], [trace_info]),
+        ?assertEqual({no_swm_call, {rar, "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org"}},
+                     ppr_reauth(Old, New)).
+
+ppr_changing_wildcard_apn_config_reauthorizes_access_test() ->
+        Wildcard = fun(AgentInfo) -> (ims_config(AgentInfo))#'APN-Configuration'{'Service-Selection' = "*"} end,
+        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+                     ppr_reauth(n3ua([Wildcard([])]), n3ua([Wildcard(pgw_agent_info())]))).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
