@@ -279,6 +279,10 @@ tx_access_auth_response(Data, Result) ->
 
 access_auth_response_result(#ue_fsm_data{access_auth_final = true}, {ok, _AuthTuples}) ->
         ok;
+access_auth_response_result(Data, {error, #epdg_dia_rc{} = SwxDiaRC}) ->
+        DiaRC = dia_rc_from_swx_error(SwxDiaRC),
+        log_swx_rejection(Data, "MAR", SwxDiaRC, DiaRC),
+        {error, DiaRC};
 access_auth_response_result(_Data, Result) ->
         Result.
 
@@ -850,7 +854,11 @@ state_wait_swx_saa(enter, _OldState, Data) ->
 state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_swx_saa ~p, ~p~n", [Result, Data]),
         case Result of
-        {error, _SAType, DiaRC} ->
+        {error, _SAType, SwxDiaRC} ->
+                %% e.g. DIAMETER_ERROR_USER_NO_NON_3GPP_SUBSCRIPTION (5450):
+                %% the access authorization is rejected.
+                DiaRC = dia_rc_from_swx_error(SwxDiaRC),
+                log_swx_rejection(Data, "SAR REGISTRATION", SwxDiaRC, DiaRC),
                 case {Data#ue_fsm_data.access_if, maps:is_key(eap_msk, Data#ue_fsm_data.access_auth_keying_material)} of
                 {swm, true} ->
                         tx_access_auth_response(Data, {error, DiaRC});
@@ -1017,7 +1025,10 @@ state_authenticated_wait_swx_saa(enter, _OldState, Data) ->
 
 state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
         case Result of
-        {error, SAType, DiaRC} -> DiaRC;
+        {error, SAType, SwxDiaRC} ->
+                %% Only used for USER_DEREGISTRATION below (PGW_UPDATE maps its
+                %% own result): a session termination is not redirected.
+                DiaRC = dia_rc_from_swx_error(SwxDiaRC#epdg_dia_rc{aaa_server_name = undefined});
         {ok, SAType, ResInfo} -> DiaRC = #epdg_dia_rc{result_code = 2001, s6b_authz = ResInfo}
         end,
         lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_saa SAType=~p ResulCode=~p, ~p~n", [SAType, DiaRC, Data]),
@@ -1060,7 +1071,7 @@ handle_pgw_update_saa({ok, _SAType, ResInfo}, #ue_fsm_data{s6b_pending = {Sessio
                          s6b_resp_pid = undefined,
                          s6b_authz = S6bAuthz};
 handle_pgw_update_saa({error, _SAType, SwxDiaRC}, #ue_fsm_data{s6b_pending = {SessionId, Session}} = Data) ->
-        S6bDiaRC = s6b_dia_rc_from_swx_error(SwxDiaRC),
+        S6bDiaRC = dia_rc_from_swx_error(SwxDiaRC),
         lager:error("S6b authorization failed: SWx SAR PGW_UPDATE rejected imsi=~p session_id=~p apn=~p "
                     "swx_vendor_id=~p swx_result_code=~p s6b_result_code=~p~n",
                     [Data#ue_fsm_data.imsi, SessionId, maps:get(apn, Session),
@@ -1070,19 +1081,36 @@ handle_pgw_update_saa({error, _SAType, SwxDiaRC}, #ue_fsm_data{s6b_pending = {Se
         Data#ue_fsm_data{s6b_pending = undefined,
                          s6b_resp_pid = undefined}.
 
-%% The S6b AAA carries only a base Result-Code. A base Result-Code from the HSS
+%% The S6b AAA and the SWm/STa DEA and STA carry only a base Result-Code
+%% (a DEA/STA with an Experimental-Result code as Result-Code would read e.g.
+%% USER_UNKNOWN 5001 as AVP_UNSUPPORTED). A base Result-Code from the HSS
 %% (e.g. DIAMETER_UNABLE_TO_COMPLY, also used when the HSS does not answer) is
 %% already a base Diameter code and is passed on. A 3GPP Experimental-Result
 %% (IDENTITY_NOT_REGISTERED, USER_UNKNOWN, ...) has no meaning as a base code
 %% and becomes DIAMETER_AUTHORIZATION_REJECTED. When another AAA server is
 %% registered for the user (IDENTITY_ALREADY_REGISTERED with
 %% 3GPP-AAA-Server-Name), the PGW is redirected to it with
-%% DIAMETER_REDIRECT_INDICATION (TS 29.273 9.1.2.2.3).
-s6b_dia_rc_from_swx_error(#epdg_dia_rc{aaa_server_name = Name}) when Name =/= undefined ->
+%% DIAMETER_REDIRECT_INDICATION (TS 29.273 9.1.2.2.3 S6b, 7.1.2.1.1 SWm,
+%% 5.1.2.1.1 STa).
+log_swx_rejection(Data, Procedure, #epdg_dia_rc{vendor_id = VendorId, result_code = SwxRC},
+                  #epdg_dia_rc{result_code = RC}) ->
+        lager:error("SWx ~s rejected by the HSS imsi=~p apn=~p swx_vendor_id=~p swx_result_code=~p (~s), "
+                    "answered with result_code=~p~n",
+                    [Procedure, Data#ue_fsm_data.imsi, Data#ue_fsm_data.apn, VendorId, SwxRC,
+                     swx_error_text(VendorId, SwxRC), RC]).
+
+swx_error_text(10415, 5001) -> "DIAMETER_ERROR_USER_UNKNOWN";
+swx_error_text(10415, 5003) -> "DIAMETER_ERROR_IDENTITY_NOT_REGISTERED";
+swx_error_text(10415, 5005) -> "DIAMETER_ERROR_IDENTITY_ALREADY_REGISTERED";
+swx_error_text(10415, 5450) -> "DIAMETER_ERROR_USER_NO_NON_3GPP_SUBSCRIPTION: no non-3GPP subscription";
+swx_error_text(undefined, 5012) -> "DIAMETER_UNABLE_TO_COMPLY";
+swx_error_text(_, _) -> "".
+
+dia_rc_from_swx_error(#epdg_dia_rc{aaa_server_name = Name}) when Name =/= undefined ->
         #epdg_dia_rc{result_code = 3006, aaa_server_name = Name}; %% DIAMETER_REDIRECT_INDICATION
-s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined, result_code = RC}) ->
+dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined, result_code = RC}) ->
         #epdg_dia_rc{result_code = RC};
-s6b_dia_rc_from_swx_error(#epdg_dia_rc{}) ->
+dia_rc_from_swx_error(#epdg_dia_rc{}) ->
         #epdg_dia_rc{result_code = 5003}. %% DIAMETER_AUTHORIZATION_REJECTED
 
 handle_swx_ppr_authenticated(Data) ->
@@ -1460,37 +1488,50 @@ pgw_update_failure_maps_swx_code_to_s6b_result_code_test() ->
         lists:foreach(
           fun(ERC) ->
                   ?assertEqual(#epdg_dia_rc{result_code = 5003},
-                               s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = 10415,
+                               dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = 10415,
                                                                       result_code = ERC}))
           end,
           [5001, 5003, 5005, 5450]),
         %% IDENTITY_ALREADY_REGISTERED with the AAA on record -> redirect
         ?assertEqual(#epdg_dia_rc{result_code = 3006, aaa_server_name = <<"aaa2.localdomain">>},
-                     s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+                     dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = 10415, result_code = 5005,
                                                             aaa_server_name = <<"aaa2.localdomain">>})),
         %% base Result-Code is passed on (UNABLE_TO_COMPLY, also used for no answer)
         ?assertEqual(#epdg_dia_rc{result_code = 5012},
-                     s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined,
+                     dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined,
                                                             result_code = 5012})).
 
-%% Stand-in for the aaa_diameter_swx gen_server: answers every call with ok
-%% and forwards the request to the test process.
-with_fake_swx(Fun) ->
+%% Stand-in for a registered gen_server (aaa_diameter_swx, aaa_diameter_swm):
+%% answers every call with ok and forwards the request to the test process
+%% tagged with Tag.
+with_fake_server(Name, Tag, Fun) ->
         Parent = self(),
         Fake = spawn(fun Loop() ->
                              receive
                              {'$gen_call', From, Req} ->
                                      gen_server:reply(From, ok),
-                                     Parent ! {swx_call, Req},
+                                     Parent ! {Tag, Req},
                                      Loop();
                              stop -> ok
                              end
                      end),
-        true = register(aaa_diameter_swx, Fake),
+        true = register(Name, Fake),
         try Fun()
         after
-                unregister(aaa_diameter_swx),
+                unregister(Name),
                 Fake ! stop
+        end.
+
+with_fake_swx(Fun) ->
+        with_fake_server(aaa_diameter_swx, swx_call, Fun).
+
+with_fake_swm(Fun) ->
+        with_fake_server(aaa_diameter_swm, swm_call, Fun).
+
+expect_swm_call() ->
+        receive
+        {swm_call, Req} -> Req
+        after 200 -> no_swm_call
         end.
 
 expect_swx_call() ->
@@ -1658,6 +1699,56 @@ pgw_update_already_registered_redirects_pgw_test() ->
         ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
         ?assertMatch(#epdg_dia_rc{result_code = 3006, aaa_server_name = <<"aaa2.localdomain">>},
                      expect_s6b_aaa()).
+
+maa_failure_is_answered_with_base_result_code_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
+        %% DIAMETER_ERROR_USER_UNKNOWN must not reach the DEA as 5001 (AVP_UNSUPPORTED)
+        ?assertEqual({error, #epdg_dia_rc{result_code = 5003}},
+                     access_auth_response_result(Data, {error, #epdg_dia_rc{vendor_id = 10415,
+                                                                            result_code = 5001}})),
+        ?assertEqual({error, #epdg_dia_rc{result_code = 5012}},
+                     access_auth_response_result(Data, {error, #epdg_dia_rc{result_code = 5012}})),
+        ?assertEqual({error, #epdg_dia_rc{result_code = 3006, aaa_server_name = <<"aaa2.localdomain">>}},
+                     access_auth_response_result(Data, {error, #epdg_dia_rc{vendor_id = 10415,
+                                                                            result_code = 5005,
+                                                                            aaa_server_name = <<"aaa2.localdomain">>}})).
+
+saa_no_non_3gpp_subscription_rejects_access_authorization_test() ->
+        with_fake_swm(fun() ->
+                Data = #ue_fsm_data{imsi = "311435300070580", apn = "ims", access_if = swm,
+                                    access_auth_keying_material = #{eap_msk => <<1:512>>}},
+                From = {self(), make_ref()},
+                SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5450},
+                {next_state, state_new, Data1, [{reply, From, ok}]} =
+                        state_wait_swx_saa({call, From}, {rx_swx_saa, {error, 1, SwxDiaRC}}, Data),
+                ?assertEqual({dea_auth_resp, "311435300070580", {error, #epdg_dia_rc{result_code = 5003}}},
+                             expect_swm_call()),
+                ?assertEqual(#{}, Data1#ue_fsm_data.access_auth_keying_material)
+        end).
+
+failed_deregistration_sta_carries_base_result_code_test() ->
+        with_fake_swm(fun() ->
+                Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}},
+                From = {self(), make_ref()},
+                %% even with the AAA on record: a session termination is not redirected
+                SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+                                        aaa_server_name = <<"aaa2.localdomain">>},
+                {next_state, state_new, _, _} =
+                        state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {error, 5, SwxDiaRC}}, Data),
+                ?assertEqual({sta, "311435300070580", #epdg_dia_rc{result_code = 5003}}, expect_swm_call())
+        end).
+
+failed_deregistration_s6b_sta_carries_base_result_code_test() ->
+        Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}, access_sess_active = false,
+                                                  s6b_resp_pid = self()},
+        From = {self(), make_ref()},
+        SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5003},
+        {next_state, state_new, _, _} =
+                state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {error, 5, SwxDiaRC}}, Data),
+        receive
+        {sta, DiaRC} -> ?assertEqual(#epdg_dia_rc{result_code = 5003}, DiaRC)
+        after 1000 -> ?assert(false)
+        end.
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
