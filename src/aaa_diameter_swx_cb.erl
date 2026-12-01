@@ -244,13 +244,38 @@ handle_error(Reason, _Request, _SvcName, _Peer) ->
     lager:error("SWx error: ~p~n", [Reason]),
     {error, Reason}.
 %% handle_error/5
-handle_error(Reason, _Request, _SvcName, _Peer, ExtraPars) ->
-    lager:error("SWx error: ~p, ExtraPars: ~p~n", [Reason, ExtraPars]),
+%% Called instead of handle_answer/5 when a MAR/SAR sent with diameter:call
+%% (detach) gets no answer (timeout, failover, peer gone). The UE FSM that sent
+%% it is waiting for the answer, so hand it a failure; otherwise it would wait
+%% forever, with every request postponed behind it.
+handle_error(Reason, Request, _SvcName, _Peer, ReqPid) ->
+    lager:error("SWx error: ~p, request ~p, ReqPid: ~p~n", [Reason, request_name(Request), ReqPid]),
+    notify_fsm_no_answer(request_msg(Request), ReqPid),
     {error, Reason}.
 
 %% ------------------------------------------------------------------
 %% Internal Function Definitions
 %% ------------------------------------------------------------------
+
+request_msg(#diameter_packet{msg = Msg}) -> Msg;
+request_msg(Msg) -> Msg.
+
+request_name(Request) ->
+    case request_msg(Request) of
+    Msg when is_tuple(Msg) -> element(1, Msg);
+    Msg -> Msg
+    end.
+
+%% DIAMETER_UNABLE_TO_COMPLY: the HSS could not be reached, nothing more specific is known.
+no_answer_dia_rc() ->
+    #epdg_dia_rc{vendor_id = undefined, result_code = 5012}.
+
+notify_fsm_no_answer(#'MAR'{}, ReqPid) when is_pid(ReqPid) ->
+    aaa_ue_fsm:ev_rx_swx_maa(ReqPid, {error, no_answer_dia_rc()});
+notify_fsm_no_answer(#'SAR'{'Server-Assignment-Type' = SAType}, ReqPid) when is_pid(ReqPid) ->
+    aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {error, SAType, no_answer_dia_rc()});
+notify_fsm_no_answer(_Msg, _ReqPid) ->
+    ok.
 
 parse_epdg_dia_rc([], []) ->
     #epdg_dia_rc{vendor_id = undefined, result_code = 2001 };

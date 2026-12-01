@@ -39,6 +39,7 @@
 -author('Alexander Couzens <lynxis@fe80.eu>').
 
 -include_lib("diameter_3gpp_ts29_273_swx.hrl").
+-include("conv.hrl").
 -include_lib("diameter/include/diameter_gen_base_rfc6733.hrl").
 -include_lib("diameter/include/diameter.hrl").
 
@@ -120,3 +121,74 @@ encode_mar_with_sip_authentication_context_test() ->
                          msg = AMar}),
 
     ?assertMatch({_, _}, binary:match(Encoded#diameter_packet.bin, AuthContext)).
+
+%% handle_error/5: a MAR/SAR without answer must be reported to the UE FSM
+%% that sent it, otherwise the FSM stays in its wait state forever.
+
+
+%% Stand-in for the UE FSM: answers one gen_statem call with ok and
+%% forwards the call message to the test process.
+fake_fsm(Parent) ->
+    spawn_link(fun() ->
+        receive
+        {'$gen_call', From, Msg} ->
+            gen_statem:reply(From, ok),
+            Parent ! {fsm_call, Msg}
+        after 1000 ->
+            Parent ! fsm_no_call
+        end
+    end).
+
+expect_fsm_call() ->
+    receive
+    {fsm_call, Msg} -> Msg;
+    fsm_no_call -> no_call
+    after 2000 -> no_call
+    end.
+
+sar(Type) ->
+    #'SAR'{'Session-Id' = "session",
+           'User-Name' = "311435300070580",
+           'Auth-Session-State' = 1,
+           'Server-Assignment-Type' = Type}.
+
+mar() ->
+    #'MAR'{'Session-Id' = "session",
+           'User-Name' = "311435300070580",
+           'Auth-Session-State' = 1,
+           'SIP-Number-Auth-Items' = 1}.
+
+mar_without_answer_fails_maa_in_fsm_test() ->
+    Fsm = fake_fsm(self()),
+    ?assertEqual({error, timeout},
+                 aaa_diameter_swx_cb:handle_error(timeout, mar(), svc, peer, Fsm)),
+    ?assertEqual({rx_swx_maa, {error, #epdg_dia_rc{result_code = 5012}}},
+                 expect_fsm_call()).
+
+sar_without_answer_fails_saa_in_fsm_test() ->
+    Fsm = fake_fsm(self()),
+    ?assertEqual({error, timeout},
+                 aaa_diameter_swx_cb:handle_error(timeout, sar(13), svc, peer, Fsm)),
+    ?assertEqual({rx_swx_saa, {error, 13, #epdg_dia_rc{result_code = 5012}}},
+                 expect_fsm_call()).
+
+sar_in_diameter_packet_without_answer_fails_saa_in_fsm_test() ->
+    Fsm = fake_fsm(self()),
+    Packet = #diameter_packet{msg = sar(5)},
+    ?assertEqual({error, failover},
+                 aaa_diameter_swx_cb:handle_error(failover, Packet, svc, peer, Fsm)),
+    ?assertEqual({rx_swx_saa, {error, 5, #epdg_dia_rc{result_code = 5012}}},
+                 expect_fsm_call()).
+
+other_request_without_answer_does_not_call_fsm_test() ->
+    Fsm = fake_fsm(self()),
+    ?assertEqual({error, timeout},
+                 aaa_diameter_swx_cb:handle_error(timeout, ['PPA'], svc, peer, Fsm)),
+    ?assertEqual(no_call, expect_fsm_call()).
+
+gone_fsm_does_not_crash_handle_error_test() ->
+    Dead = spawn(fun() -> ok end),
+    MRef = monitor(process, Dead),
+    receive {'DOWN', MRef, process, Dead, _} -> ok end,
+    ?assertEqual({error, timeout},
+                 aaa_diameter_swx_cb:handle_error(timeout, sar(13), svc, peer, Dead)).
