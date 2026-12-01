@@ -328,15 +328,23 @@ s6b_aaa_authz_fields_from_n3ua([N3UA], Apn) ->
 s6b_aaa_authz_fields_from_n3ua(_, _Apn) ->
     #{}.
 
-select_apn_config([], _Apn) ->
-    [];
-select_apn_config(ApnConfigs, []) ->
-    [hd(ApnConfigs)];
+%% The APN-Configuration for the AAR's APN: its own (APN compared without
+%% case and Operator Identifier), else the wildcard APN's, else none. Never
+%% another APN's configuration.
 select_apn_config(ApnConfigs, Apn) ->
     case [Config || #'APN-Configuration'{'Service-Selection' = ServiceSelection} = Config <- ApnConfigs,
-                    ServiceSelection =:= Apn] of
-    [Match | _] -> [Match];
-    [] -> [hd(ApnConfigs)]
+                    conv:same_apn(ServiceSelection, Apn)] of
+    [Match | _] ->
+        [Match];
+    [] ->
+        case [Config || #'APN-Configuration'{'Service-Selection' = "*"} = Config <- ApnConfigs] ++
+             [Config || #'APN-Configuration'{'Service-Selection' = <<"*">>} = Config <- ApnConfigs] of
+        [Wildcard | _] ->
+            [Wildcard];
+        [] ->
+            lager:notice("S6b AAA: no APN-Configuration for APN ~p in the user profile~n", [Apn]),
+            []
+        end
     end.
 
 maybe_put(_Key, [], Acc) ->
@@ -404,6 +412,32 @@ s6b_aaa_redirect_encodes_as_answer_message_with_e_bit_test() ->
     ?assertEqual(?DIAMETER_REDIRECT_INDICATION, ResultCode),
     ?assertEqual([<<"aaa://aaa2.localdomain">>],
                  [Data || #diameter_avp{code = 292, data = Data} <- Avps]).
+
+apn_config(Apn, ContextId) ->
+    #'APN-Configuration'{'Context-Identifier' = ContextId, 'PDN-Type' = 0, 'Service-Selection' = Apn}.
+
+select_apn_config_matches_apn_without_case_and_operator_identifier_test() ->
+    Configs = [apn_config("internet", 1), apn_config("ims", 2)],
+    ?assertEqual([apn_config("ims", 2)], select_apn_config(Configs, "ims")),
+    ?assertEqual([apn_config("ims", 2)], select_apn_config(Configs, "IMS")),
+    ?assertEqual([apn_config("ims", 2)], select_apn_config(Configs, <<"ims.mnc435.mcc311.gprs">>)).
+
+select_apn_config_does_not_fall_back_to_another_apn_test() ->
+    Configs = [apn_config("internet", 1), apn_config("ims", 2)],
+    ?assertEqual([], select_apn_config(Configs, "mms")),
+    ?assertEqual([], select_apn_config([], "ims")).
+
+select_apn_config_uses_wildcard_apn_test() ->
+    Configs = [apn_config("ims", 2), apn_config("*", 3)],
+    ?assertEqual([apn_config("*", 3)], select_apn_config(Configs, "mms")),
+    ?assertEqual([apn_config("ims", 2)], select_apn_config(Configs, "ims")).
+
+s6b_aaa_for_unknown_apn_carries_no_apn_configuration_test() ->
+    N3UA = [#'Non-3GPP-User-Data'{'APN-Configuration' = [apn_config("internet", 1)]}],
+    DiaRC = #epdg_dia_rc{result_code = ?DIAMETER_SUCCESS, s6b_authz = #{non_3gpp_user_data => N3UA}},
+    ?assertMatch(#'AAA'{'Result-Code' = ?DIAMETER_SUCCESS, 'APN-Configuration' = []},
+                 s6b_aaa_response(<<"s6b;1">>, 16777999, 2, <<"aaa.local">>, <<"local">>,
+                                  "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "ims", DiaRC)).
 
 s6b_aaa_failure_without_aaa_on_record_is_an_aaa_test() ->
     ?assertMatch(#'AAA'{'Result-Code' = 5003},
