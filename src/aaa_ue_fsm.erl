@@ -728,6 +728,14 @@ state_new({call, From}, rx_s6b_str, Data) ->
         DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
         {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
+%% Reached when an access STR was postponed while waiting for an SWx answer
+%% and the user ended up unregistered (failed authentication or completed
+%% deregistration): there is no access session left to terminate.
+state_new({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
+        lager:info("ue_fsm state_new event=rx_access_session_termination access_if=~p without active access session, ~p~n",
+                   [AccessIf, Data]),
+        {keep_state, Data, [{reply,From,{error, 5002}}]}; %% UNKNOWN_SESSION_ID
+
 state_new({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [Data]),
         %% No need to inform anybody else, tear down FSM:
@@ -769,7 +777,10 @@ state_wait_swx_maa({call, From}, rx_s6b_str, Data) ->
 state_wait_swx_maa({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_wait_swx_maa event=rx_swx_rtr ~p~n", [Data]),
         %% No need to inform anybody else, tear down FSM:
-        {stop_and_reply, normal, [{reply,From,ok}], Data}.
+        {stop_and_reply, normal, [{reply,From,ok}], Data};
+
+state_wait_swx_maa({call, From}, Ev, Data) ->
+        handle_event_while_waiting_for_swx(state_wait_swx_maa, From, Ev, Data).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_wait_swx_saa:
@@ -824,7 +835,10 @@ state_wait_swx_saa({call, From}, rx_s6b_str, Data) ->
 state_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_swx_rtr ~p~n", [Data]),
         %% No need to inform anybody else, tear down FSM:
-        {stop_and_reply, normal, [{reply,From,ok}], Data}.
+        {stop_and_reply, normal, [{reply,From,ok}], Data};
+
+state_wait_swx_saa({call, From}, Ev, Data) ->
+        handle_event_while_waiting_for_swx(state_wait_swx_saa, From, Ev, Data).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_authenticated:
@@ -972,7 +986,45 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
 state_authenticated_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
     lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_rtr ~p~n", [Data]),
     %% We are already tearing down in an ordered manner, accept and do nothing.
-    {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]}.
+    {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
+
+state_authenticated_wait_swx_saa({call, From}, Ev, Data) ->
+        handle_event_while_waiting_for_swx(state_authenticated_wait_swx_saa, From, Ev, Data).
+
+%% Events received while an SWx request (MAR/SAR) is outstanding. The FSM
+%% handles one SWx transaction at a time, so requests that would change the
+%% user's state are postponed until the answer has been processed; they are
+%% then handled by whatever state the answer led to. Answers to requests the
+%% AAA sent earlier need no further action and are acknowledged directly, as
+%% state_authenticated does. Anything else is refused instead of crashing the
+%% FSM with a function_clause.
+handle_event_while_waiting_for_swx(State, From, Ev, Data) ->
+        case swx_wait_action(event_name(Ev)) of
+        postpone ->
+                lager:info("ue_fsm ~p event=~p postponed until the SWx answer is processed~n",
+                           [State, event_name(Ev)]),
+                {keep_state, Data, [postpone]};
+        ack ->
+                lager:info("ue_fsm ~p event=~p acknowledged while waiting for SWx answer~n",
+                           [State, event_name(Ev)]),
+                {keep_state, Data, [{reply,From,ok}]};
+        refuse ->
+                lager:notice("ue_fsm ~p: Unexpected call event ~p while waiting for SWx answer, ~p~n",
+                             [State, Ev, Data]),
+                {keep_state, Data, [{reply,From,{error, unexpected_event}}]}
+        end.
+
+event_name(Ev) when is_tuple(Ev) -> element(1, Ev);
+event_name(Ev) -> Ev.
+
+swx_wait_action(rx_s6b_aar) -> postpone;
+swx_wait_action(rx_s6b_str) -> postpone;
+swx_wait_action(rx_access_auth_request) -> postpone;
+swx_wait_action(rx_access_session_termination) -> postpone;
+swx_wait_action(rx_access_reauth_answer) -> ack;
+swx_wait_action(rx_access_auth_request_cmd) -> ack;
+swx_wait_action(rx_s6b_raa) -> ack;
+swx_wait_action(_) -> refuse.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_dereg_net_initiated_wait_s6b_asa:
@@ -1158,5 +1210,75 @@ pgw_update_merge_keeps_existing_profile_when_hss_returns_empty_user_data_test() 
         ?assertEqual(non_3gpp_user_data(), maps:get(non_3gpp_user_data, Merged)),
         ?assertEqual([70368744177664], maps:get(aar_mip6_feature_vector, Merged)),
         ?assertEqual([0], maps:get(an_trusted, Merged)).
+
+s6b_aar_event() ->
+        {rx_s6b_aar, "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+         "internet", [], []}.
+
+access_auth_request_event() ->
+        {rx_access_auth_request, swm, s2b, "epdg.localdomain", "sess;1",
+         "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "internet",
+         1, #{}, []}.
+
+authenticated_data() ->
+        #ue_fsm_data{imsi = "311435300070580",
+                     access_if = swm,
+                     access_sess_active = true,
+                     pgw_sess_active = true}.
+
+state_changing_events_are_postponed_while_sar_outstanding_test() ->
+        Data = authenticated_data(),
+        From = {self(), make_ref()},
+        lists:foreach(
+          fun(Ev) ->
+                  ?assertEqual({keep_state, Data, [postpone]},
+                               state_authenticated_wait_swx_saa({call, From}, Ev, Data))
+          end,
+          [s6b_aar_event(), rx_s6b_str, {rx_access_session_termination, swm},
+           access_auth_request_event()]).
+
+answers_are_acknowledged_while_sar_outstanding_test() ->
+        Data = authenticated_data(),
+        From = {self(), make_ref()},
+        lists:foreach(
+          fun(Ev) ->
+                  ?assertEqual({keep_state, Data, [{reply, From, ok}]},
+                               state_authenticated_wait_swx_saa({call, From}, Ev, Data))
+          end,
+          [{rx_s6b_raa, ok}, {rx_access_reauth_answer, swm, ok},
+           {rx_access_auth_request_cmd, swm}]).
+
+unexpected_event_while_sar_outstanding_is_refused_test() ->
+        Data = authenticated_data(),
+        From = {self(), make_ref()},
+        ?assertEqual({keep_state, Data, [{reply, From, {error, unexpected_event}}]},
+                     state_authenticated_wait_swx_saa({call, From}, {rx_unknown, x}, Data)),
+        ?assertEqual({keep_state, Data, [{reply, From, {error, unexpected_event}}]},
+                     state_authenticated_wait_swx_saa({call, From}, rx_unknown, Data)).
+
+access_str_is_postponed_while_registration_sar_outstanding_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
+        From = {self(), make_ref()},
+        ?assertEqual({keep_state, Data, [postpone]},
+                     state_wait_swx_saa({call, From}, {rx_access_session_termination, swm}, Data)),
+        ?assertEqual({keep_state, Data, [postpone]},
+                     state_wait_swx_saa({call, From}, access_auth_request_event(), Data)),
+        %% S6b STR keeps its explicit answer: no S6b session exists yet.
+        ?assertMatch({keep_state, Data, [{reply, From, {error, #epdg_dia_rc{result_code = 5002}}}]},
+                     state_wait_swx_saa({call, From}, rx_s6b_str, Data)).
+
+access_str_is_postponed_while_mar_outstanding_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
+        From = {self(), make_ref()},
+        ?assertEqual({keep_state, Data, [postpone]},
+                     state_wait_swx_maa({call, From}, {rx_access_session_termination, swm}, Data)),
+        ?assertEqual({keep_state, Data, [{reply, From, {error, unexpected_event}}]},
+                     state_wait_swx_maa({call, From}, {rx_unknown, x}, Data)).
+
+postponed_access_str_without_access_session_is_unknown_session_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
+        From = {self(), make_ref()},
+        ?assertEqual({keep_state, Data, [{reply, From, {error, 5002}}]},
+                     state_new({call, From}, {rx_access_session_termination, swm}, Data)).
 
 -endif.
