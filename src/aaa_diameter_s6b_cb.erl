@@ -233,16 +233,16 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'ASA')  ->
     lager:info("S6b Rx ASA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
     % Obtain Imsi from originating Request:
-    #'ASR'{'User-Name' = [NAI]} = Request,
+    #'ASR'{'User-Name' = [NAI], 'Session-Id' = SessionId} = Request,
     Imsi = conv:nai_to_imsi(NAI),
     PidRes = aaa_ue_fsm:get_pid_by_imsi(Imsi),
     #'ASA'{'Result-Code' = ResultCode} = Msg,
     DiaRC = #epdg_dia_rc{result_code = ResultCode},
     case conv:dia_rc_success(DiaRC) of
     ok ->
-        aaa_ue_fsm:ev_rx_s6b_asa(PidRes, ok);
+        aaa_ue_fsm:ev_rx_s6b_asa(PidRes, {SessionId, ok});
     _ ->
-        aaa_ue_fsm:ev_rx_s6b_asa(PidRes, {error, DiaRC})
+        aaa_ue_fsm:ev_rx_s6b_asa(PidRes, {SessionId, {error, DiaRC}})
     end,
     {ok, Msg};
 

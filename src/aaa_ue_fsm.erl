@@ -247,10 +247,10 @@ ev_rx_s6b_raa(Pid, Result) ->
                 {error, Err}
         end.
 
-ev_rx_s6b_asa(Pid, Result) ->
-        lager:info("ue_fsm ev_rx_s6b_asa: ~p~n", [Result]),
+ev_rx_s6b_asa(Pid, {SessionId, Result}) ->
+        lager:info("ue_fsm ev_rx_s6b_asa: ~p ~p~n", [SessionId, Result]),
         try
-                gen_statem:call(Pid, {rx_s6b_asa, Result})
+                gen_statem:call(Pid, {rx_s6b_asa, SessionId, Result})
         catch
         exit:Err ->
                 {error, Err}
@@ -1159,7 +1159,8 @@ handle_swx_ppr_authenticated(OldData, NewData) ->
         {true, true} ->
                 lager:info("ue_fsm imsi=~p: SWx PPR changed the trace data, re-authorizing the PGW sessions~n",
                            [NewData#ue_fsm_data.imsi]),
-                aaa_diameter_s6b:tx_reauth_request(NewData#ue_fsm_data.nai);
+                [aaa_diameter_s6b:tx_reauth_request(SessionId, NewData#ue_fsm_data.nai)
+                 || SessionId <- maps:keys(NewData#ue_fsm_data.s6b_sessions)];
         _ ->
                 ok
         end,
@@ -1245,15 +1246,27 @@ swx_wait_action(_) -> refuse.
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_dereg_net_initiated_wait_s6b_asa:
 %% HSS asked us to do deregistration towards the user.
-%% Transmit S6b ASR towards PGW and wait for ASA back.
+%% Transmit an S6b ASR for every S6b session (PDN connection) and wait for
+%% their ASAs, or the timeout; without S6b session go on at once.
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 state_dereg_net_initiated_wait_s6b_asa(enter, _OldState, Data) ->
-        aaa_diameter_s6b:tx_as_request(Data#ue_fsm_data.nai),
-        {keep_state, Data, {state_timeout,?TIMEOUT_VAL_WAIT_S6b_ANSWER,s6b_asa_timeout}};
+        case maps:keys(Data#ue_fsm_data.s6b_sessions) of
+        [] ->
+                {keep_state, Data, {state_timeout, 0, s6b_asa_timeout}};
+        SessionIds ->
+                [aaa_diameter_s6b:tx_as_request(SessionId, Data#ue_fsm_data.nai) || SessionId <- SessionIds],
+                {keep_state, Data, {state_timeout,?TIMEOUT_VAL_WAIT_S6b_ANSWER,s6b_asa_timeout}}
+        end;
 
-state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, _Result}, Data) ->
-        {next_state, state_dereg_net_initiated_wait_swm_asa, Data, [{reply,From,ok}]};
+state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, SessionId, Result}, Data) ->
+        lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_s6b_asa SessionId=~p result=~p~n",
+                   [SessionId, Result]),
+        Data1 = Data#ue_fsm_data{s6b_sessions = maps:remove(SessionId, Data#ue_fsm_data.s6b_sessions)},
+        case pgw_sess_active(Data1) of
+        false -> {next_state, state_dereg_net_initiated_wait_swm_asa, Data1, [{reply,From,ok}]};
+        true -> {keep_state, Data1, [{reply,From,ok}]}
+        end;
 
 state_dereg_net_initiated_wait_s6b_asa({call, From}, rx_swx_rtr, Data) ->
     lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_swx_rtr ~p~n", [Data]),
@@ -1950,7 +1963,7 @@ ppr_changing_s6b_session_apn_reauthorizes_access_test() ->
 ppr_changing_trace_data_reauthorizes_pgw_sessions_test() ->
         Old = n3ua([ims_config([])]),
         New = n3ua([ims_config([])], [trace_info]),
-        ?assertEqual({no_swm_call, {rar, "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org"}},
+        ?assertEqual({no_swm_call, {rar, "s6b;1", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org"}},
                      ppr_reauth(Old, New)).
 
 ppr_changing_wildcard_apn_config_reauthorizes_access_test() ->
@@ -1981,6 +1994,47 @@ dea_authorization_carries_hss_mip6_agent_info_test() ->
         N3UA = [#'Non-3GPP-User-Data'{'APN-Configuration' = [Internet, Config]}],
         {ok, Authz} = swm_success_with_authz(Data, #{non_3gpp_user_data => N3UA}),
         ?assertEqual([Config], maps:get(apn_configuration, Authz)).
+
+ppr_trace_change_sends_one_rar_per_s6b_session_test() ->
+        Old = n3ua([ims_config([])]),
+        New = n3ua([ims_config([])], [trace_info]),
+        Data = (ppr_data(Old))#ue_fsm_data{s6b_sessions = #{"s6b;1" => ims_session(),
+                                                            "s6b;2" => internet_session()}},
+        with_fake_reauth_servers(fun() ->
+                From = {self(), make_ref()},
+                {keep_state, _, _} = state_authenticated({call, From}, {rx_swx_ppr, New}, Data),
+                Rars = lists:sort([expect_s6b_call(), expect_s6b_call()]),
+                NAI = "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+                ?assertEqual([{rar, "s6b;1", NAI}, {rar, "s6b;2", NAI}], Rars),
+                ?assertEqual(no_s6b_call, expect_s6b_call())
+        end).
+
+network_dereg_sends_one_asr_per_s6b_session_and_waits_for_all_asas_test() ->
+        with_fake_server(aaa_diameter_s6b, s6b_call, fun() ->
+                NAI = "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+                Data = (authenticated_data())#ue_fsm_data{nai = NAI,
+                                                          s6b_sessions = #{"s6b;1" => ims_session(),
+                                                                           "s6b;2" => internet_session()}},
+                {keep_state, Data, {state_timeout, ?TIMEOUT_VAL_WAIT_S6b_ANSWER, s6b_asa_timeout}} =
+                        state_dereg_net_initiated_wait_s6b_asa(enter, state_authenticated, Data),
+                ?assertEqual([{asr, "s6b;1", NAI}, {asr, "s6b;2", NAI}],
+                             lists:sort([expect_s6b_call(), expect_s6b_call()])),
+                From = {self(), make_ref()},
+                {keep_state, Data1, [{reply, From, ok}]} =
+                        state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, "s6b;1", ok}, Data),
+                ?assertEqual(#{"s6b;2" => internet_session()}, Data1#ue_fsm_data.s6b_sessions),
+                {next_state, state_dereg_net_initiated_wait_swm_asa, Data2, [{reply, From, ok}]} =
+                        state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, "s6b;2", ok}, Data1),
+                ?assertEqual(#{}, Data2#ue_fsm_data.s6b_sessions)
+        end).
+
+network_dereg_without_s6b_session_goes_on_at_once_test() ->
+        with_fake_server(aaa_diameter_s6b, s6b_call, fun() ->
+                Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}},
+                ?assertEqual({keep_state, Data, {state_timeout, 0, s6b_asa_timeout}},
+                             state_dereg_net_initiated_wait_s6b_asa(enter, state_authenticated, Data)),
+                ?assertEqual(no_s6b_call, expect_s6b_call())
+        end).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},

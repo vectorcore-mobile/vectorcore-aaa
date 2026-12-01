@@ -49,7 +49,8 @@
 %% gen_server Function Exports
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, peer_down/3]).
 -export([code_change/3]).
--export([tx_reauth_request/1, tx_as_request/1]).
+-export([tx_reauth_request/2, tx_as_request/2]).
+
 -export([tx_aa_answer/2, tx_st_answer/2]).
 
 %% Diameter Application Definitions
@@ -129,20 +130,18 @@ tx_st_answer(Pid, DiaRC) ->
     % handle_request(STR) was spawned into its own process, and it's blocked waiting for STA:
     Pid ! {sta, DiaRC}.
 
-tx_reauth_request(NAI) ->
-    gen_server:call(?SERVER, {rar, NAI}).
+%% RAR and ASR act on an existing S6b session: they carry that session's
+%% Session-Id, as set by the PGW in its AAR (RFC 6733 8.3, 8.5; TS 29.273
+%% 9.1.2.4, 9.1.2.5). One request per S6b session.
+tx_reauth_request(SessionId, NAI) ->
+    gen_server:call(?SERVER, {rar, SessionId, NAI}).
 
-tx_as_request(NAI) ->
-    gen_server:call(?SERVER, {asr, NAI}).
+tx_as_request(SessionId, NAI) ->
+    gen_server:call(?SERVER, {asr, SessionId, NAI}).
 
-handle_call({rar, NAI}, _From, State) ->
-    lager:debug("S6b Tx RAR NAI=~p~n", [NAI]),
-    SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, dia_s6b_origin_host, ?ENV_DEFAULT_ORIG_HOST)),
-    RAR = #'RAR'{'Session-Id' = SessionId,
-                 'Auth-Application-Id' = ?DIAMETER_APP_ID_S6b,
-                 'Re-Auth-Request-Type' = ?'RE-AUTH-REQUEST-TYPE_AUTHORIZE_ONLY',
-                 'User-Name' = [NAI]
-                },
+handle_call({rar, SessionId, NAI}, _From, State) ->
+    lager:debug("S6b Tx RAR SessionId=~p NAI=~p~n", [SessionId, NAI]),
+    RAR = build_rar(SessionId, NAI),
     lager:debug("S6b Tx RAR: ~p~n", [RAR]),
     Ret = diameter_call(RAR, State),
     case Ret of
@@ -153,14 +152,9 @@ handle_call({rar, NAI}, _From, State) ->
             {reply, {error, Err}, State}
     end;
 
-handle_call({asr, NAI}, _From, State) ->
-    lager:debug("S6b Tx ASR NAI=~p~n", [NAI]),
-    SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, dia_s6b_origin_host, ?ENV_DEFAULT_ORIG_HOST)),
-    ASR = #'ASR'{'Session-Id' = SessionId,
-                 'Auth-Application-Id' = ?DIAMETER_APP_ID_S6b,
-                 'User-Name' = [NAI],
-                 'Auth-Session-State' = [?'AUTH-SESSION-STATE_NO_STATE_MAINTAINED']
-                },
+handle_call({asr, SessionId, NAI}, _From, State) ->
+    lager:debug("S6b Tx ASR SessionId=~p NAI=~p~n", [SessionId, NAI]),
+    ASR = build_asr(SessionId, NAI),
     lager:debug("S6b Tx ASR: ~p~n", [ASR]),
     Ret = diameter_call(ASR, State),
     case Ret of
@@ -173,6 +167,18 @@ handle_call({asr, NAI}, _From, State) ->
 
 handle_call(Info, _From, State) ->
     error_logger:error_report(["unknown handle_call", {module, ?MODULE}, {info, Info}, {state, State}]).
+
+build_rar(SessionId, NAI) ->
+    #'RAR'{'Session-Id' = SessionId,
+           'Auth-Application-Id' = ?DIAMETER_APP_ID_S6b,
+           'Re-Auth-Request-Type' = ?'RE-AUTH-REQUEST-TYPE_AUTHORIZE_ONLY',
+           'User-Name' = [NAI]}.
+
+build_asr(SessionId, NAI) ->
+    #'ASR'{'Session-Id' = SessionId,
+           'Auth-Application-Id' = ?DIAMETER_APP_ID_S6b,
+           'User-Name' = [NAI],
+           'Auth-Session-State' = [?'AUTH-SESSION-STATE_NO_STATE_MAINTAINED']}.
 
 %% @callback gen_server
 handle_cast(stop, State) ->
@@ -206,3 +212,17 @@ terminate(_Reason, _State) ->
 diameter_call(Msg, State) ->
     diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, [{timeout, State#s6b_state.tx_timeout},
                                                 detach]).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+rar_and_asr_use_the_s6b_session_id_test() ->
+    NAI = "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+    RAR = build_rar(<<"pgw;123;1">>, NAI),
+    ?assertEqual(<<"pgw;123;1">>, RAR#'RAR'.'Session-Id'),
+    ?assertEqual([NAI], RAR#'RAR'.'User-Name'),
+    ASR = build_asr(<<"pgw;123;1">>, NAI),
+    ?assertEqual(<<"pgw;123;1">>, ASR#'ASR'.'Session-Id'),
+    ?assertEqual([NAI], ASR#'ASR'.'User-Name').
+
+-endif.
