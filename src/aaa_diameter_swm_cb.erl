@@ -651,6 +651,39 @@ swm_dea_failure_without_aaa_on_record_is_not_redirected_test() ->
 			   {error, #epdg_dia_rc{result_code = 5012}}),
 	?assertMatch(#'DEA'{'Result-Code' = 5012}, DEA).
 
+%% AAA-7: MIP6-Agent-Info in the APN-Configuration goes out in the DEA
+%% (IETF AVP 486, vendor 0, M-bit) and decodes back.
+dea_encodes_mip6_agent_info_in_apn_configuration_test() ->
+	Host = #'MIP-Home-Agent-Host'{'Destination-Realm' = "epc.mnc435.mcc311.3gppnetwork.org",
+				      'Destination-Host' = "pgw1.epc.mnc435.mcc311.3gppnetwork.org"},
+	AgentInfo = #'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}],
+				       'MIP-Home-Agent-Host' = [Host]},
+	ApnConfig = #'APN-Configuration'{
+		'Context-Identifier' = 1,
+		'PDN-Type' = 0,
+		'Service-Selection' = "ims",
+		'PDN-GW-Allocation-Type' = [1],
+		'MIP6-Agent-Info' = [AgentInfo],
+		'AMBR' = [#'AMBR'{'Max-Requested-Bandwidth-UL' = 1000000,
+				   'Max-Requested-Bandwidth-DL' = 2000000}]},
+	DEA = dea_response(<<"session">>, ?DIAMETER_APP_ID_SWm, 1,
+			   <<"aaa.local">>, <<"local">>, <<"311435300070580">>,
+			   {ok, #{eap_msk => <<1:512>>, apn_configuration => [ApnConfig]}}),
+	Hdr = #diameter_header{version = 1, hop_by_hop_id = 1, end_to_end_id = 2},
+	#diameter_packet{bin = Bin} =
+		diameter_codec:encode(diameter_3gpp_ts29_273_swm, #diameter_packet{header = Hdr, msg = DEA}),
+	%% MIP6-Agent-Info: code 486, flags M only (no V-bit, no vendor id)
+	?assertNotEqual(nomatch, binary:match(Bin, <<486:32, 16#40>>)),
+	#diameter_packet{msg = Decoded, errors = []} =
+		diameter_codec:decode(diameter_3gpp_ts29_273_swm, Bin),
+	[#'APN-Configuration'{'Service-Selection' = "ims",
+			      'PDN-GW-Allocation-Type' = [1],
+			      'MIP6-Agent-Info' = [DecodedAgentInfo]}] = Decoded#'DEA'.'APN-Configuration',
+	?assertMatch(#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}],
+					'MIP-Home-Agent-Host' = [#'MIP-Home-Agent-Host'{
+						'Destination-Host' = "pgw1.epc.mnc435.mcc311.3gppnetwork.org"}]},
+		     DecodedAgentInfo).
+
 dea_failure_does_not_include_eap_master_session_key_test() ->
 	DEA = dea_response("session", ?DIAMETER_APP_ID_SWm, 1,
 			   <<"aaa.local">>, <<"local">>, <<"311435300070580">>,

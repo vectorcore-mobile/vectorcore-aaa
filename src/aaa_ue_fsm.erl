@@ -1958,6 +1958,30 @@ ppr_changing_wildcard_apn_config_reauthorizes_access_test() ->
         ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
                      ppr_reauth(n3ua([Wildcard([])]), n3ua([Wildcard(pgw_agent_info())]))).
 
+%% AAA-7: the APN-Configuration from the HSS reaches the DEA unchanged, with
+%% the PGW identity (MIP6-Agent-Info) and PDN-GW-Allocation-Type.
+hss_ims_config_with_pgw() ->
+        Host = #'MIP-Home-Agent-Host'{'Destination-Realm' = "epc.mnc435.mcc311.3gppnetwork.org",
+                                      'Destination-Host' = "pgw1.epc.mnc435.mcc311.3gppnetwork.org"},
+        #'APN-Configuration'{'Context-Identifier' = 1,
+                             'PDN-Type' = 0,
+                             'Service-Selection' = "ims",
+                             'PDN-GW-Allocation-Type' = [1], %% DYNAMIC
+                             'MIP6-Agent-Info' = [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}],
+                                                                     'MIP-Home-Agent-Host' = [Host]}],
+                             'AMBR' = [#'AMBR'{'Max-Requested-Bandwidth-UL' = 1000000,
+                                               'Max-Requested-Bandwidth-DL' = 2000000}]}.
+
+dea_authorization_carries_hss_mip6_agent_info_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580", apn = "ims", access_if = swm,
+                            access_auth_keying_material = #{eap_msk => <<1:512>>}},
+        Config = hss_ims_config_with_pgw(),
+        Internet = #'APN-Configuration'{'Context-Identifier' = 2, 'PDN-Type' = 0,
+                                        'Service-Selection' = "internet"},
+        N3UA = [#'Non-3GPP-User-Data'{'APN-Configuration' = [Internet, Config]}],
+        {ok, Authz} = swm_success_with_authz(Data, #{non_3gpp_user_data => N3UA}),
+        ?assertEqual([Config], maps:get(apn_configuration, Authz)).
+
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
         From = {self(), make_ref()},
