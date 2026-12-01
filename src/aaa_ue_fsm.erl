@@ -977,14 +977,7 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
         lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_saa SAType=~p ResulCode=~p, ~p~n", [SAType, DiaRC, Data]),
         case SAType of
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE' ->
-                S6bAuthz = merge_s6b_authz(Data#ue_fsm_data.s6b_authz,
-                                            DiaRC#epdg_dia_rc.s6b_authz),
-                aaa_diameter_s6b:tx_aa_answer(Data#ue_fsm_data.s6b_resp_pid,
-                                               DiaRC#epdg_dia_rc{s6b_authz = S6bAuthz}),
-                Data1 = Data#ue_fsm_data{pgw_sess_active = true,
-                                          s6b_resp_pid = undefined,
-                                          s6b_authz = S6bAuthz},
-                {next_state, state_authenticated, Data1, [{reply,From,ok}]};
+                {next_state, state_authenticated, handle_pgw_update_saa(Result, Data), [{reply,From,ok}]};
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION' ->
                 case Data#ue_fsm_data.s6b_resp_pid of
                 undefined -> %% SWm initiated
@@ -1007,6 +1000,37 @@ state_authenticated_wait_swx_saa({call, From}, Ev, Data) ->
         handle_event_while_waiting_for_swx(state_authenticated_wait_swx_saa, From, Ev, Data);
 state_authenticated_wait_swx_saa(internal, {rx_swx_ppr, _}, _Data) ->
         {keep_state_and_data, [postpone]}.
+
+%% SAA for the SAR PGW_UPDATE sent on an S6b AAR: answer the waiting S6b AAR.
+%% Only a successful update authorizes the PGW session and merges the profile
+%% returned by the HSS; on failure the PGW session stays inactive and the
+%% stored profile is kept.
+handle_pgw_update_saa({ok, _SAType, ResInfo}, Data) ->
+        S6bAuthz = merge_s6b_authz(Data#ue_fsm_data.s6b_authz, ResInfo),
+        aaa_diameter_s6b:tx_aa_answer(Data#ue_fsm_data.s6b_resp_pid,
+                                       #epdg_dia_rc{result_code = 2001, s6b_authz = S6bAuthz}),
+        Data#ue_fsm_data{pgw_sess_active = true,
+                         s6b_resp_pid = undefined,
+                         s6b_authz = S6bAuthz};
+handle_pgw_update_saa({error, _SAType, SwxDiaRC}, Data) ->
+        S6bDiaRC = s6b_dia_rc_from_swx_error(SwxDiaRC),
+        lager:error("S6b authorization failed: SWx SAR PGW_UPDATE rejected imsi=~p apn=~p "
+                    "swx_vendor_id=~p swx_result_code=~p s6b_result_code=~p~n",
+                    [Data#ue_fsm_data.imsi, Data#ue_fsm_data.apn,
+                     SwxDiaRC#epdg_dia_rc.vendor_id, SwxDiaRC#epdg_dia_rc.result_code,
+                     S6bDiaRC#epdg_dia_rc.result_code]),
+        aaa_diameter_s6b:tx_aa_answer(Data#ue_fsm_data.s6b_resp_pid, S6bDiaRC),
+        Data#ue_fsm_data{s6b_resp_pid = undefined}.
+
+%% The S6b AAA carries only a base Result-Code. A base Result-Code from the HSS
+%% (e.g. DIAMETER_UNABLE_TO_COMPLY, also used when the HSS does not answer) is
+%% already a base Diameter code and is passed on. A 3GPP Experimental-Result
+%% (IDENTITY_NOT_REGISTERED, USER_UNKNOWN, ...) has no meaning as a base code
+%% and becomes DIAMETER_AUTHORIZATION_REJECTED.
+s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined, result_code = RC}) ->
+        #epdg_dia_rc{result_code = RC};
+s6b_dia_rc_from_swx_error(#epdg_dia_rc{}) ->
+        #epdg_dia_rc{result_code = 5003}. %% DIAMETER_AUTHORIZATION_REJECTED
 
 handle_swx_ppr_authenticated(Data) ->
         %% 3GPP TS 29.273 8.1.2.3.3:
@@ -1334,6 +1358,60 @@ ppr_without_authenticated_session_is_acknowledged_test() ->
                      state_new({call, From}, ppr_event(), Data)),
         ?assertEqual(keep_state_and_data,
                      state_new(internal, ppr_event(), Data)).
+
+pgw_update_pending_data() ->
+        #ue_fsm_data{imsi = "311435300070580",
+                     apn = "ims",
+                     access_if = swm,
+                     access_sess_active = true,
+                     pgw_sess_active = false,
+                     s6b_resp_pid = self(),
+                     s6b_authz = #{non_3gpp_user_data => non_3gpp_user_data()}}.
+
+expect_s6b_aaa() ->
+        receive
+        {aaa, DiaRC} -> DiaRC
+        after 1000 -> no_aaa
+        end.
+
+pgw_update_success_activates_pgw_session_test() ->
+        Data = pgw_update_pending_data(),
+        From = {self(), make_ref()},
+        Result = {ok, 13, #{non_3gpp_user_data => []}},
+        {next_state, state_authenticated, Data1, [{reply, From, ok}]} =
+                state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data),
+        ?assertEqual(true, Data1#ue_fsm_data.pgw_sess_active),
+        ?assertEqual(undefined, Data1#ue_fsm_data.s6b_resp_pid),
+        #epdg_dia_rc{result_code = RC, s6b_authz = Authz} = expect_s6b_aaa(),
+        ?assertEqual(2001, RC),
+        %% empty user data from the HSS keeps the stored profile
+        ?assertEqual(non_3gpp_user_data(), maps:get(non_3gpp_user_data, Authz)).
+
+pgw_update_failure_does_not_activate_pgw_session_test() ->
+        Data = pgw_update_pending_data(),
+        From = {self(), make_ref()},
+        %% DIAMETER_ERROR_IDENTITY_NOT_REGISTERED (Experimental-Result)
+        SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5003},
+        {next_state, state_authenticated, Data1, [{reply, From, ok}]} =
+                state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {error, 13, SwxDiaRC}}, Data),
+        ?assertEqual(false, Data1#ue_fsm_data.pgw_sess_active),
+        ?assertEqual(undefined, Data1#ue_fsm_data.s6b_resp_pid),
+        ?assertEqual(Data#ue_fsm_data.s6b_authz, Data1#ue_fsm_data.s6b_authz),
+        ?assertMatch(#epdg_dia_rc{vendor_id = undefined, result_code = 5003}, expect_s6b_aaa()).
+
+pgw_update_failure_maps_swx_code_to_s6b_result_code_test() ->
+        %% Experimental-Result -> DIAMETER_AUTHORIZATION_REJECTED
+        lists:foreach(
+          fun(ERC) ->
+                  ?assertEqual(#epdg_dia_rc{result_code = 5003},
+                               s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = 10415,
+                                                                      result_code = ERC}))
+          end,
+          [5001, 5003, 5005, 5450]),
+        %% base Result-Code is passed on (UNABLE_TO_COMPLY, also used for no answer)
+        ?assertEqual(#epdg_dia_rc{result_code = 5012},
+                     s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined,
+                                                            result_code = 5012})).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
