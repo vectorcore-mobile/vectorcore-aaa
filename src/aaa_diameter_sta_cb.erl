@@ -6,6 +6,7 @@
 
 -include_lib("diameter/include/diameter.hrl").
 -include_lib("diameter_3gpp_ts29_273_sta.hrl").
+-include_lib("diameter/include/diameter_gen_base_rfc6733.hrl").
 -include("conv.hrl").
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
@@ -15,6 +16,7 @@
 	 handle_answer/4, handle_error/4, handle_request/3]).
 
 -define(DIAMETER_SUCCESS, 2001).
+-define(DIAMETER_REDIRECT_INDICATION, 3006).
 -define(DIAMETER_MISSING_AVP, 5005).
 -define(DIAMETER_UNABLE_TO_COMPLY, 5012).
 -define(DIAMETER_ERROR_USER_UNKNOWN, 5001).
@@ -254,6 +256,40 @@ wait_pending(sta) ->
 	end.
 
 dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, Result) ->
+	case aaa_server_name(Result) of
+	undefined ->
+		dea_response_local(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, Result);
+	AAAServerName ->
+		dea_redirect(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, AAAServerName)
+	end.
+
+%% Another AAA server is registered for the user in the HSS: redirect the
+%% access request to it (TS 29.273 5.1.2.1.1): DIAMETER_REDIRECT_INDICATION with
+%% Redirect-Host set to the AAA named in the SWx 3GPP-AAA-Server-Name.
+%% A 3xxx answer sets the E-bit and then follows the answer-message format,
+%% not the DEA one (RFC 6733 7.1.3, 7.2); Redirect-Host goes in its * [ AVP ]
+%% (6.1.7). diameter encodes this record with the base dictionary and sets the
+%% E-bit itself.
+dea_redirect(SessionId, _AuthAppId, _AuthReqType, OH, OR, NAI, AAAServerName) ->
+	lager:error("STa DEA redirect imsi=~p: another AAA server is registered for the user in the HSS, "
+		    "redirect_host=~p~n", [imsi_from_nai(NAI), AAAServerName]),
+	#'diameter_base_answer-message'{'Session-Id' = [SessionId],
+					'Origin-Host' = OH,
+					'Origin-Realm' = OR,
+					'Result-Code' = ?DIAMETER_REDIRECT_INDICATION,
+					'AVP' = [#diameter_avp{name = 'Redirect-Host',
+							       value = redirect_host_uri(AAAServerName)}]}.
+
+%% Redirect-Host is a DiameterURI, 3GPP-AAA-Server-Name a DiameterIdentity.
+redirect_host_uri(AAAServerName) ->
+	iolist_to_binary(["aaa://", AAAServerName]).
+
+aaa_server_name({eap_context, Result, _EapId, _Identity}) -> aaa_server_name(Result);
+aaa_server_name({error, #epdg_dia_rc{aaa_server_name = Name}}) -> Name;
+aaa_server_name(#epdg_dia_rc{aaa_server_name = Name}) -> Name;
+aaa_server_name(_) -> undefined.
+
+dea_response_local(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, Result) ->
 	EapMsk = eap_master_session_key(Result),
 	log_eap_master_session_key(NAI, EapMsk),
 	#'DEA'{'Session-Id' = SessionId,
@@ -456,6 +492,51 @@ dea_success_includes_eap_master_session_key_test() ->
 	?assertEqual(MSK, DEA#'DEA'.'EAP-Master-Session-Key'),
 	?assertEqual(64, byte_size(DEA#'DEA'.'EAP-Master-Session-Key')),
 	?assertMatch(<<?EAP_CODE_SUCCESS, 1, 4:16/integer-big>>, DEA#'DEA'.'EAP-Payload').
+
+sta_redirect_result() ->
+	%% DIAMETER_ERROR_IDENTITY_ALREADY_REGISTERED from the HSS, with the AAA on record
+	{eap_context, {error, #epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+	                                    aaa_server_name = <<"aaa2.localdomain">>}}, 1, undefined}.
+
+sta_dea_redirects_to_aaa_on_record_test() ->
+	Ans = dea_response("session", ?DIAMETER_APP_ID_STa, 1, <<"aaa.local">>, <<"local">>,
+			   <<"0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org">>,
+			   sta_redirect_result()),
+	?assertMatch(#'diameter_base_answer-message'{'Session-Id' = ["session"],
+						      'Result-Code' = ?DIAMETER_REDIRECT_INDICATION,
+						      'AVP' = [#diameter_avp{name = 'Redirect-Host',
+									     value = <<"aaa://aaa2.localdomain">>}]},
+		     Ans).
+
+sta_dea_redirect_encodes_as_answer_message_with_e_bit_test() ->
+	Ans = dea_response(<<"session">>, ?DIAMETER_APP_ID_STa, 1, <<"aaa.local">>, <<"local">>,
+			   <<"0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org">>,
+			   sta_redirect_result()),
+	%% As diameter encodes a reply: the request's command code and application id,
+	%% rfc => 6733 (the service default), so Redirect-Host takes the RFC 6733
+	%% defaults for port and transport.
+	Hdr = #diameter_header{version = 1, cmd_code = 268, application_id = ?DIAMETER_APP_ID_STa,
+				hop_by_hop_id = 1, end_to_end_id = 2,
+				is_request = false, is_proxiable = true},
+	#diameter_packet{bin = <<1, _Len:24, Flags, 268:24, _/binary>> = Bin} =
+		diameter_codec:encode(diameter_gen_base_rfc6733, #{rfc => 6733, ordered_encode => false},
+				      #diameter_packet{header = Hdr, msg = Ans}),
+	?assertEqual(16#20, Flags band 16#20),
+	%% strict_mbit off: Redirect-Host is only allowed through * [ AVP ].
+	#diameter_packet{msg = Decoded, errors = []} =
+		diameter_codec:decode({diameter_gen_base_rfc6733, diameter_3gpp_ts29_273_sta},
+				      #{decode_format => record, string_decode => false,
+					strict_mbit => false, rfc => 6733}, Bin),
+	#'diameter_base_answer-message'{'Result-Code' = ResultCode, 'AVP' = Avps} = Decoded,
+	?assertEqual(?DIAMETER_REDIRECT_INDICATION, ResultCode),
+	?assertEqual([<<"aaa://aaa2.localdomain">>],
+		     [Data || #diameter_avp{code = 292, data = Data} <- Avps]).
+
+sta_dea_failure_without_aaa_on_record_is_not_redirected_test() ->
+	DEA = dea_response("session", ?DIAMETER_APP_ID_STa, 1, <<"aaa.local">>, <<"local">>,
+			   <<"0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org">>,
+			   {error, #epdg_dia_rc{result_code = 5012}}),
+	?assertMatch(#'DEA'{'Result-Code' = 5012}, DEA).
 
 dea_failure_does_not_include_eap_master_session_key_test() ->
 	DEA = dea_response(<<"session">>, ?DIAMETER_APP_ID_STa, 1,

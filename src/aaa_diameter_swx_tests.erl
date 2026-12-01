@@ -192,3 +192,38 @@ gone_fsm_does_not_crash_handle_error_test() ->
     receive {'DOWN', MRef, process, Dead, _} -> ok end,
     ?assertEqual({error, timeout},
                  aaa_diameter_swx_cb:handle_error(timeout, sar(13), svc, peer, Dead)).
+
+%% MAA/SAA DIAMETER_ERROR_IDENTITY_ALREADY_REGISTERED: the AAA on record
+%% (3GPP-AAA-Server-Name) is passed to the UE FSM for the redirect.
+
+already_registered() ->
+    [#'Experimental-Result'{'Vendor-Id' = 10415, 'Experimental-Result-Code' = 5005}].
+
+maa_already_registered_passes_aaa_on_record_to_fsm_test() ->
+    Fsm = fake_fsm(self()),
+    MAA = #'MAA'{'Session-Id' = "session", 'User-Name' = "311435300070580",
+                 'Auth-Session-State' = 1,
+                 'Experimental-Result' = already_registered(),
+                 '3GPP-AAA-Server-Name' = [<<"aaa2.localdomain">>]},
+    aaa_diameter_swx_cb:handle_answer(#diameter_packet{msg = MAA, errors = []}, mar(), svc, peer, Fsm),
+    ?assertEqual({rx_swx_maa, {error, #epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+                                                   aaa_server_name = <<"aaa2.localdomain">>}}},
+                 expect_fsm_call()).
+
+saa_already_registered_passes_aaa_on_record_to_fsm_test() ->
+    Fsm = fake_fsm(self()),
+    SAA = #'SAA'{'Session-Id' = "session", 'User-Name' = "311435300070580",
+                 'Auth-Session-State' = 1,
+                 'Experimental-Result' = already_registered(),
+                 '3GPP-AAA-Server-Name' = [<<"aaa2.localdomain">>]},
+    aaa_diameter_swx_cb:handle_answer(#diameter_packet{msg = SAA, errors = []}, sar(1), svc, peer, Fsm),
+    ?assertEqual({rx_swx_saa, {error, 1, #epdg_dia_rc{vendor_id = 10415, result_code = 5005,
+                                                      aaa_server_name = <<"aaa2.localdomain">>}}},
+                 expect_fsm_call()).
+
+maa_failure_without_aaa_server_name_has_no_aaa_on_record_test() ->
+    Fsm = fake_fsm(self()),
+    MAA = #'MAA'{'Session-Id' = "session", 'User-Name' = "311435300070580",
+                 'Auth-Session-State' = 1, 'Result-Code' = [5012]},
+    aaa_diameter_swx_cb:handle_answer(#diameter_packet{msg = MAA, errors = []}, mar(), svc, peer, Fsm),
+    ?assertEqual({rx_swx_maa, {error, #epdg_dia_rc{result_code = 5012}}}, expect_fsm_call()).

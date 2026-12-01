@@ -193,8 +193,12 @@ handle_request(Msg, _SvcName, Peer) ->
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'MAA')  ->
     lager:info("SWx Rx MAA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
     #'MAA'{'Result-Code' = ResultCodeOpt,
-           'Experimental-Result' = ExperimentalResultOpt} = Msg,
-    DiaRC = parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+           'Experimental-Result' = ExperimentalResultOpt,
+           'User-Name' = UserName,
+           '3GPP-AAA-Server-Name' = AAAServerNameOpt} = Msg,
+    DiaRC = with_aaa_server_name('MAA', UserName,
+                                 parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+                                 AAAServerNameOpt),
     case conv:dia_rc_success(DiaRC) of
     ok ->
         #'MAA'{'SIP-Auth-Data-Item' = SipAuthTuples} = Msg,
@@ -211,8 +215,12 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
     #'SAR'{'Server-Assignment-Type' = SAType} = Request,
     % Retrieve fields from answer:
     #'SAA'{'Result-Code' = ResultCodeOpt,
-           'Experimental-Result' = ExperimentalResultOpt} = Msg,
-    DiaRC = parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+           'Experimental-Result' = ExperimentalResultOpt,
+           'User-Name' = UserName,
+           '3GPP-AAA-Server-Name' = AAAServerNameOpt} = Msg,
+    DiaRC = with_aaa_server_name('SAA', UserName,
+                                 parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+                                 AAAServerNameOpt),
     case conv:dia_rc_success(DiaRC) of
     ok ->
         #'SAA'{'Non-3GPP-User-Data' = N3UA} = Msg,
@@ -276,6 +284,22 @@ notify_fsm_no_answer(#'SAR'{'Server-Assignment-Type' = SAType}, ReqPid) when is_
     aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {error, SAType, no_answer_dia_rc()});
 notify_fsm_no_answer(_Msg, _ReqPid) ->
     ok.
+
+%% TS 29.273 8.1.2.1.2 / 8.1.2.2.2.2: when another AAA server is registered
+%% for the user, the HSS answers DIAMETER_ERROR_IDENTITY_ALREADY_REGISTERED
+%% with that AAA in 3GPP-AAA-Server-Name. Keep it so the access request can be
+%% redirected there (7.1.2.1.1 SWm, 5.1.2.1.1 STa, 9.1.2.2.3 S6b).
+with_aaa_server_name(_Cmd, _UserName, DiaRC, []) ->
+    DiaRC;
+with_aaa_server_name(Cmd, UserName, #epdg_dia_rc{result_code = RC} = DiaRC, [Name]) ->
+    case conv:dia_rc_success(DiaRC) of
+    ok ->
+        DiaRC;
+    _ ->
+        lager:error("SWx ~p: HSS rejected user=~p result_code=~p: another AAA server is "
+                    "registered for the user aaa_server_name=~p~n", [Cmd, UserName, RC, Name]),
+        DiaRC#epdg_dia_rc{aaa_server_name = Name}
+    end.
 
 parse_epdg_dia_rc([], []) ->
     #epdg_dia_rc{vendor_id = undefined, result_code = 2001 };
