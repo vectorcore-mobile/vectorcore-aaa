@@ -252,3 +252,30 @@ encode_sar_pgw_update_with_vni_and_context_identifier_test() ->
     [VNI] = Decoded#'SAR'.'Visited-Network-Identifier',
     ?assertEqual(<<"mnc435.mcc311.3gppnetwork.org">>, iolist_to_binary(VNI)),
     ?assertEqual([2], Decoded#'SAR'.'Context-Identifier').
+
+%% Service-Selection (and the other PGW_UPDATE AVPs) only in SAR PGW_UPDATE.
+build_sar_pgw_update_carries_apn_and_pgw_identity_test() ->
+    AgentInfo = [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}]}],
+    SAR = aaa_diameter_swx:build_sar("session", "311435300070580", 13, "ims", AgentInfo,
+                                     #{visited_network_identifier => [<<"vni">>],
+                                       context_identifier => [1]}),
+    ?assertMatch(#'SAR'{'Server-Assignment-Type' = 13,
+                        'Service-Selection' = ["ims"],
+                        'MIP6-Agent-Info' = AgentInfo,
+                        'Visited-Network-Identifier' = [<<"vni">>],
+                        'Context-Identifier' = [1]}, SAR).
+
+build_sar_other_types_carry_no_service_selection_test() ->
+    lists:foreach(
+      fun(Type) ->
+              SAR = aaa_diameter_swx:build_sar("session", "311435300070580", Type, "ims", [], #{}),
+              ?assertMatch(#'SAR'{'Server-Assignment-Type' = Type,
+                                  'Service-Selection' = [],
+                                  'MIP6-Agent-Info' = [],
+                                  'Visited-Network-Identifier' = [],
+                                  'Context-Identifier' = []}, SAR)
+      end,
+      [1, 5, 8, 12]),
+    %% an access APN that is not known yet is not sent either
+    ?assertMatch(#'SAR'{'Service-Selection' = []},
+                 aaa_diameter_swx:build_sar("session", "311435300070580", 1, undefined, [], #{})).

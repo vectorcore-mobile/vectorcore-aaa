@@ -53,6 +53,9 @@
 -export([multimedia_auth_request/6, multimedia_auth_request/7]).
 -export([server_assignment_request/4, server_assignment_request/5]).
 -export([test/0, test/1]).
+-ifdef(TEST).
+-export([build_sar/6]).
+-endif.
 
 %% Diameter Application Definitions
 -define(SERVER, ?MODULE).
@@ -202,18 +205,7 @@ handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, Authorization
 handle_call({sar, {IMSI, Type, APN, AgentInfoOpt, Extra}}, {Pid, _Tag} = _From, State) ->
     lager:debug("SWx Tx SAR Imsi=~p Type=~p APN=~p AgentInfoOpt=~p Extra=~p~n", [IMSI, Type, APN, AgentInfoOpt, Extra]),
     SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, origin_host, ?ENV_DEFAULT_ORIG_HOST)),
-    SAR = #'SAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
-                    'Vendor-Id'           = ?VENDOR_ID_3GPP,
-                    'Auth-Application-Id' = [?DIAMETER_APP_ID_SWX]},
-                 'Session-Id' = SessionId,
-                 'User-Name' = IMSI,
-                 'Auth-Session-State' = 1,
-                 'Server-Assignment-Type' = Type,
-                 'Service-Selection' = [APN],
-                 'MIP6-Agent-Info' = AgentInfoOpt,
-                 'Visited-Network-Identifier' = maps:get(visited_network_identifier, Extra, []),
-                 'Context-Identifier' = maps:get(context_identifier, Extra, [])
-                },
+    SAR = build_sar(SessionId, IMSI, Type, APN, AgentInfoOpt, Extra),
     Ret = diameter_call(SAR, Pid, State),
     case Ret of
         ok ->
@@ -251,6 +243,27 @@ terminate(_Reason, _State) ->
 %% ------------------------------------------------------------------
 %% Internal Function Definitions
 %% ------------------------------------------------------------------
+
+%% Service-Selection, MIP6-Agent-Info, Visited-Network-Identifier and
+%% Context-Identifier are defined for SAR PGW_UPDATE only
+%% (TS 29.273 8.1.2.2.2.1 Table /1); other types carry none of them.
+build_sar(SessionId, IMSI, Type, APN, AgentInfoOpt, Extra) ->
+    SAR = #'SAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
+                    'Vendor-Id'           = ?VENDOR_ID_3GPP,
+                    'Auth-Application-Id' = [?DIAMETER_APP_ID_SWX]},
+                 'Session-Id' = SessionId,
+                 'User-Name' = IMSI,
+                 'Auth-Session-State' = 1,
+                 'Server-Assignment-Type' = Type},
+    case Type of
+    ?'SERVER-ASSIGNMENT-TYPE_PGW_UPDATE' ->
+        SAR#'SAR'{'Service-Selection' = [APN],
+                  'MIP6-Agent-Info' = AgentInfoOpt,
+                  'Visited-Network-Identifier' = maps:get(visited_network_identifier, Extra, []),
+                  'Context-Identifier' = maps:get(context_identifier, Extra, [])};
+    _ ->
+        SAR
+    end.
 
 diameter_call(Msg, Pid, State) ->
     diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, [{extra, [Pid]},
