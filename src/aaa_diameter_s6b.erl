@@ -49,7 +49,7 @@
 %% gen_server Function Exports
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, peer_down/3]).
 -export([code_change/3]).
--export([tx_reauth_request/2, tx_as_request/2]).
+-export([tx_reauth_request/3, tx_as_request/3]).
 
 -export([tx_aa_answer/2, tx_st_answer/2]).
 
@@ -133,17 +133,20 @@ tx_st_answer(Pid, DiaRC) ->
 %% RAR and ASR act on an existing S6b session: they carry that session's
 %% Session-Id, as set by the PGW in its AAR (RFC 6733 8.3, 8.5; TS 29.273
 %% 9.1.2.4, 9.1.2.5). One request per S6b session.
-tx_reauth_request(SessionId, NAI) ->
-    gen_server:call(?SERVER, {rar, SessionId, NAI}).
+%% Pgw: the session's PGW as seen in its AAR, #{origin_host, origin_realm,
+%% peer} (peer: the Diameter connection the AAR came in on, the PGW itself or
+%% a relay/DRA), or undefined if not known.
+tx_reauth_request(SessionId, NAI, Pgw) ->
+    gen_server:call(?SERVER, {rar, SessionId, NAI, Pgw}).
 
-tx_as_request(SessionId, NAI) ->
-    gen_server:call(?SERVER, {asr, SessionId, NAI}).
+tx_as_request(SessionId, NAI, Pgw) ->
+    gen_server:call(?SERVER, {asr, SessionId, NAI, Pgw}).
 
-handle_call({rar, SessionId, NAI}, _From, State) ->
-    lager:debug("S6b Tx RAR SessionId=~p NAI=~p~n", [SessionId, NAI]),
-    RAR = build_rar(SessionId, NAI),
+handle_call({rar, SessionId, NAI, Pgw}, _From, State) ->
+    lager:debug("S6b Tx RAR SessionId=~p NAI=~p Pgw=~p~n", [SessionId, NAI, Pgw]),
+    RAR = build_rar(SessionId, NAI, Pgw),
     lager:debug("S6b Tx RAR: ~p~n", [RAR]),
-    Ret = diameter_call(RAR, State),
+    Ret = diameter_call(RAR, call_filter(Pgw), State),
     case Ret of
         ok ->
             {reply, ok, State};
@@ -152,11 +155,11 @@ handle_call({rar, SessionId, NAI}, _From, State) ->
             {reply, {error, Err}, State}
     end;
 
-handle_call({asr, SessionId, NAI}, _From, State) ->
-    lager:debug("S6b Tx ASR SessionId=~p NAI=~p~n", [SessionId, NAI]),
-    ASR = build_asr(SessionId, NAI),
+handle_call({asr, SessionId, NAI, Pgw}, _From, State) ->
+    lager:debug("S6b Tx ASR SessionId=~p NAI=~p Pgw=~p~n", [SessionId, NAI, Pgw]),
+    ASR = build_asr(SessionId, NAI, Pgw),
     lager:debug("S6b Tx ASR: ~p~n", [ASR]),
-    Ret = diameter_call(ASR, State),
+    Ret = diameter_call(ASR, call_filter(Pgw), State),
     case Ret of
         ok ->
             {reply, ok, State};
@@ -168,17 +171,30 @@ handle_call({asr, SessionId, NAI}, _From, State) ->
 handle_call(Info, _From, State) ->
     error_logger:error_report(["unknown handle_call", {module, ?MODULE}, {info, Info}, {state, State}]).
 
-build_rar(SessionId, NAI) ->
+%% Destination-Host/-Realm: the PGW (the AAR's Origin-Host/-Realm). Left
+%% undefined when not known; prepare_request then uses the picked peer.
+build_rar(SessionId, NAI, Pgw) ->
     #'RAR'{'Session-Id' = SessionId,
+           'Destination-Host' = pgw_field(origin_host, Pgw),
+           'Destination-Realm' = pgw_field(origin_realm, Pgw),
            'Auth-Application-Id' = ?DIAMETER_APP_ID_S6b,
            'Re-Auth-Request-Type' = ?'RE-AUTH-REQUEST-TYPE_AUTHORIZE_ONLY',
            'User-Name' = [NAI]}.
 
-build_asr(SessionId, NAI) ->
+build_asr(SessionId, NAI, Pgw) ->
     #'ASR'{'Session-Id' = SessionId,
+           'Destination-Host' = pgw_field(origin_host, Pgw),
+           'Destination-Realm' = pgw_field(origin_realm, Pgw),
            'Auth-Application-Id' = ?DIAMETER_APP_ID_S6b,
            'User-Name' = [NAI],
            'Auth-Session-State' = [?'AUTH-SESSION-STATE_NO_STATE_MAINTAINED']}.
+
+pgw_field(Key, #{} = Pgw) -> maps:get(Key, Pgw, undefined);
+pgw_field(_Key, _) -> undefined.
+
+%% Send over the connection the session's AAR came in on.
+call_filter(#{peer := Peer}) when Peer =/= undefined -> [{filter, {host, Peer}}];
+call_filter(_) -> [].
 
 %% @callback gen_server
 handle_cast(stop, State) ->
@@ -209,20 +225,41 @@ terminate(_Reason, _State) ->
 %% Internal Function Definitions
 %% ------------------------------------------------------------------
 
-diameter_call(Msg, State) ->
-    diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, [{timeout, State#s6b_state.tx_timeout},
-                                                detach]).
+diameter_call(Msg, Opts, State) ->
+    diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, Opts ++ [{timeout, State#s6b_state.tx_timeout},
+                                                       detach]).
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
+pgw() ->
+    #{origin_host => <<"pgw1.epc.mnc435.mcc311.3gppnetwork.org">>,
+      origin_realm => <<"epc.mnc435.mcc311.3gppnetwork.org">>,
+      peer => <<"dra.epc.mnc435.mcc311.3gppnetwork.org">>}.
+
 rar_and_asr_use_the_s6b_session_id_test() ->
     NAI = "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-    RAR = build_rar(<<"pgw;123;1">>, NAI),
+    RAR = build_rar(<<"pgw;123;1">>, NAI, undefined),
     ?assertEqual(<<"pgw;123;1">>, RAR#'RAR'.'Session-Id'),
     ?assertEqual([NAI], RAR#'RAR'.'User-Name'),
-    ASR = build_asr(<<"pgw;123;1">>, NAI),
+    ASR = build_asr(<<"pgw;123;1">>, NAI, undefined),
     ?assertEqual(<<"pgw;123;1">>, ASR#'ASR'.'Session-Id'),
     ?assertEqual([NAI], ASR#'ASR'.'User-Name').
+
+rar_and_asr_are_addressed_to_the_pgw_test() ->
+    NAI = "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+    RAR = build_rar(<<"pgw;123;1">>, NAI, pgw()),
+    ?assertEqual(<<"pgw1.epc.mnc435.mcc311.3gppnetwork.org">>, RAR#'RAR'.'Destination-Host'),
+    ?assertEqual(<<"epc.mnc435.mcc311.3gppnetwork.org">>, RAR#'RAR'.'Destination-Realm'),
+    ASR = build_asr(<<"pgw;123;1">>, NAI, pgw()),
+    ?assertEqual(<<"pgw1.epc.mnc435.mcc311.3gppnetwork.org">>, ASR#'ASR'.'Destination-Host'),
+    ?assertEqual(<<"epc.mnc435.mcc311.3gppnetwork.org">>, ASR#'ASR'.'Destination-Realm'),
+    %% unknown PGW: left to prepare_request (the picked peer)
+    ?assertEqual(undefined, (build_rar(<<"s">>, NAI, undefined))#'RAR'.'Destination-Host').
+
+rar_and_asr_go_over_the_aar_connection_test() ->
+    ?assertEqual([{filter, {host, <<"dra.epc.mnc435.mcc311.3gppnetwork.org">>}}], call_filter(pgw())),
+    ?assertEqual([], call_filter(undefined)),
+    ?assertEqual([], call_filter(#{peer => undefined})).
 
 -endif.

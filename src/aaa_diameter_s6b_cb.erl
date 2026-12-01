@@ -80,13 +80,16 @@ prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
       {'Destination-Realm', DR}
       | Avps]};
 % TODO: is there a simple way to capture all the following requests?
+%% RAR/ASR: Destination-Host/-Realm name the PGW when known (set by
+%% aaa_diameter_s6b from the session's AAR; the peer may be a relay/DRA),
+%% otherwise the picked peer.
 prepare_request(#diameter_packet{msg = Req}, _, {_, Caps})
 		when is_record(Req, 'RAR') ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'RAR'{'Origin-Host' = OH,
                     'Origin-Realm' = OR,
-                    'Destination-Realm' = DR,
-                    'Destination-Host' = DH},
+                    'Destination-Realm' = default(Req#'RAR'.'Destination-Realm', DR),
+                    'Destination-Host' = default(Req#'RAR'.'Destination-Host', DH)},
     lager:debug("S6b prepare_request: ~p~n", [Msg]),
 	{send, Msg};
 prepare_request(#diameter_packet{msg = Req}, _, {_, Caps})
@@ -94,10 +97,13 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps})
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'ASR'{'Origin-Host' = OH,
                     'Origin-Realm' = OR,
-                    'Destination-Realm' = DR,
-                    'Destination-Host' = DH},
+                    'Destination-Realm' = default(Req#'ASR'.'Destination-Realm', DR),
+                    'Destination-Host' = default(Req#'ASR'.'Destination-Host', DH)},
     lager:debug("S6b prepare_request: ~p~n", [Msg]),
 	{send, Msg}.
+
+default(undefined, Default) -> Default;
+default(Value, _Default) -> Value.
 
 %% prepare_retransmit/3
 prepare_retransmit(Packet, SvcName, Peer) ->
@@ -115,6 +121,8 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
 	% extract relevant fields from DIAMETER AAR
 	#diameter_caps{origin_host = {OH,PeerOH}, origin_realm = {OR,_}} = Caps,
 	#'AAR'{'Session-Id' = SessionId,
+           'Origin-Host' = PgwOH,
+           'Origin-Realm' = PgwOR,
            'Auth-Application-Id' = AuthAppId,
            'Auth-Request-Type' = AuthReqType,
            'User-Name' = [NAI],
@@ -136,7 +144,8 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
         Imsi = normalize_imsi(conv:nai_to_imsi(NAI)),
         case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
         Pid when is_pid(Pid) ->
-            case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt}) of
+            case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt,
+                                            #{origin_host => PgwOH, origin_realm => PgwOR, peer => PeerOH}}) of
             ok ->
                 lager:debug("Waiting for S6b AAA~n", []),
                 receive
@@ -438,6 +447,22 @@ s6b_aaa_for_unknown_apn_carries_no_apn_configuration_test() ->
     ?assertMatch(#'AAA'{'Result-Code' = ?DIAMETER_SUCCESS, 'APN-Configuration' = []},
                  s6b_aaa_response(<<"s6b;1">>, 16777999, 2, <<"aaa.local">>, <<"local">>,
                                   "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "ims", DiaRC)).
+
+prepare_request_keeps_the_pgw_as_destination_test() ->
+    Caps = #diameter_caps{origin_host = {<<"aaa.local">>, <<"dra.local">>},
+                          origin_realm = {<<"local">>, <<"dra-realm">>}},
+    ToPgw = #'RAR'{'Session-Id' = <<"s">>, 'Destination-Host' = <<"pgw1">>, 'Destination-Realm' = <<"epc">>},
+    {send, #'RAR'{'Destination-Host' = <<"pgw1">>, 'Destination-Realm' = <<"epc">>,
+                  'Origin-Host' = <<"aaa.local">>}} =
+        prepare_request(#diameter_packet{msg = ToPgw}, svc, {peer, Caps}),
+    {send, #'ASR'{'Destination-Host' = <<"pgw1">>, 'Destination-Realm' = <<"epc">>}} =
+        prepare_request(#diameter_packet{msg = #'ASR'{'Session-Id' = <<"s">>,
+                                                      'Destination-Host' = <<"pgw1">>,
+                                                      'Destination-Realm' = <<"epc">>}},
+                        svc, {peer, Caps}),
+    %% PGW not known: the picked peer
+    {send, #'RAR'{'Destination-Host' = <<"dra.local">>, 'Destination-Realm' = <<"dra-realm">>}} =
+        prepare_request(#diameter_packet{msg = #'RAR'{'Session-Id' = <<"s">>}}, svc, {peer, Caps}).
 
 s6b_aaa_failure_without_aaa_on_record_is_an_aaa_test() ->
     ?assertMatch(#'AAA'{'Result-Code' = 5003},
