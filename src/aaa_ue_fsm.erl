@@ -45,6 +45,7 @@
 -export([start/1, stop/1]).
 -export([init/1,callback_mode/0,terminate/3]).
 -export([get_server_name_by_imsi/1, get_pid_by_imsi/1]).
+-export([usable_mip6_agent_info/1]).
 -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
          ev_rx_access_reauth_answer/2, ev_rx_access_auth_request_cmd/2,
          ev_rx_access_session_termination/2, ev_rx_access_abort_session_answer/2,
@@ -353,6 +354,13 @@ merge_s6b_authz_field(non_3gpp_user_data, [], Acc) ->
 merge_s6b_authz_field(Key, Value, Acc) ->
         maps:put(Key, Value, Acc).
 
+%% A MIP6-Agent-Info identifies the PGW only if it carries an address or a host.
+usable_mip6_agent_info([#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = Addr,
+                                           'MIP-Home-Agent-Host' = Host}]) ->
+        Addr =/= [] orelse Host =/= [];
+usable_mip6_agent_info(_) ->
+        false.
+
 pgw_sess_active(#ue_fsm_data{s6b_sessions = Sessions}) ->
         map_size(Sessions) > 0.
 
@@ -363,8 +371,26 @@ handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, Mip6Featur
         %% TODO: an AAR on an already authorized S6b session is answered
         %% locally; TS 29.273 9.1.2.2.3 wants the PGW identity updated on the
         %% HSS for every successful authorization.
-        case maps:is_key(SessionId, Data#ue_fsm_data.s6b_sessions) of
-        false ->
+        case {maps:is_key(SessionId, Data#ue_fsm_data.s6b_sessions),
+              usable_mip6_agent_info(AgentInfoOpt)} of
+        {false, false} ->
+                %% TS 29.273 9.1.2.2.1: the PGW shall send MIP6-Agent-Info on the
+                %% first AAR for an APN. Without it the HSS has no PGW identity to
+                %% store, so no SAR PGW_UPDATE is sent; the session is authorized
+                %% with the stored profile. The PGW identity is not derived from
+                %% the S6b peer: its Diameter identity is not necessarily the
+                %% S5/S8 FQDN the MME needs.
+                lager:warning("S6b AAR for a new session without usable MIP6-Agent-Info: no SAR PGW_UPDATE, "
+                              "PGW identity not stored on the HSS, check the PGW configuration "
+                              "imsi=~p session_id=~p apn=~p agent_info=~p~n",
+                              [Data#ue_fsm_data.imsi, SessionId, Apn, AgentInfoOpt]),
+                Session = #{apn => Apn, agent_info => AgentInfoOpt},
+                S6bAuthz = s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt),
+                aaa_diameter_s6b:tx_aa_answer(Pid, #epdg_dia_rc{result_code = 2001, s6b_authz = S6bAuthz}),
+                Data1 = Data#ue_fsm_data{s6b_sessions = maps:put(SessionId, Session, Data#ue_fsm_data.s6b_sessions),
+                                          nai = NAI},
+                {keep_state, Data1, [{reply,From,ok}]};
+        {false, true} ->
                 case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
                                                                 ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE',
                                                                 Apn, AgentInfoOpt) of
@@ -376,7 +402,7 @@ handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, Mip6Featur
                         {next_state, state_authenticated_wait_swx_saa, Data1, [{reply,From,ok}]};
                 {error, Err} -> {keep_state, Data, [{reply,From,{error, Err}}]}
                 end;
-        true ->
+        {true, _} ->
                 aaa_diameter_s6b:tx_aa_answer(Pid, #epdg_dia_rc{result_code = 2001,
                                                                  s6b_authz = s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt)}),
                 {keep_state, Data, [{reply,From,ok}]}
@@ -1462,17 +1488,20 @@ expect_swx_call() ->
         end.
 
 ims_session() -> #{apn => "ims", agent_info => []}.
-internet_session() -> #{apn => "internet", agent_info => [agent_info]}.
+pgw_agent_info() ->
+        [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}]}].
+
+internet_session() -> #{apn => "internet", agent_info => pgw_agent_info()}.
 
 aar_for_second_pdn_connection_sends_pgw_update_test() ->
         with_fake_swx(fun() ->
                 Data = authenticated_data(),
                 From = {self(), make_ref()},
                 Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-                      "internet", [agent_info], []},
+                      "internet", pgw_agent_info(), []},
                 {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
                         state_authenticated({call, From}, Ev, Data),
-                ?assertEqual({sar, {"311435300070580", 13, "internet", [agent_info]}}, expect_swx_call()),
+                ?assertEqual({sar, {"311435300070580", 13, "internet", pgw_agent_info()}}, expect_swx_call()),
                 ?assertEqual({"s6b;2", internet_session()}, Data1#ue_fsm_data.s6b_pending),
                 ?assertEqual(Data#ue_fsm_data.s6b_sessions, Data1#ue_fsm_data.s6b_sessions),
                 %% the access APN is not overwritten by the S6b APN
@@ -1525,6 +1554,33 @@ s6b_str_with_access_session_active_does_not_signal_hss_test() ->
                 ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
                 ?assertEqual(no_swx_call, expect_swx_call())
         end).
+
+aar_without_mip6_agent_info_is_authorized_without_pgw_update_test() ->
+        with_fake_swx(fun() ->
+                Data = authenticated_data(),
+                lists:foreach(
+                  fun(AgentInfo) ->
+                          From = {self(), make_ref()},
+                          Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+                                "internet", AgentInfo, []},
+                          {keep_state, Data1, [{reply, From, ok}]} =
+                                  state_authenticated({call, From}, Ev, Data),
+                          ?assertEqual(no_swx_call, expect_swx_call()),
+                          ?assertMatch(#epdg_dia_rc{result_code = 2001}, expect_s6b_aaa()),
+                          ?assertEqual(#{apn => "internet", agent_info => AgentInfo},
+                                       maps:get("s6b;2", Data1#ue_fsm_data.s6b_sessions)),
+                          ?assertEqual(undefined, Data1#ue_fsm_data.s6b_pending)
+                  end,
+                  [[], [#'MIP6-Agent-Info'{}]])
+        end).
+
+usable_mip6_agent_info_test() ->
+        ?assertEqual(false, usable_mip6_agent_info([])),
+        ?assertEqual(false, usable_mip6_agent_info([#'MIP6-Agent-Info'{}])),
+        ?assertEqual(true, usable_mip6_agent_info(pgw_agent_info())),
+        Host = #'MIP-Home-Agent-Host'{'Destination-Realm' = "epc.mnc435.mcc311.3gppnetwork.org",
+                                      'Destination-Host' = "pgw.epc.mnc435.mcc311.3gppnetwork.org"},
+        ?assertEqual(true, usable_mip6_agent_info([#'MIP6-Agent-Info'{'MIP-Home-Agent-Host' = [Host]}])).
 
 s6b_str_for_unknown_session_is_rejected_test() ->
         Data = authenticated_data(),

@@ -111,7 +111,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
         when is_record(Req, 'AAR') ->
     lager:info("S6b Rx from ~p: ~p errors ~p~n", [Caps, Req, Errors]),
 	% extract relevant fields from DIAMETER AAR
-	#diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
+	#diameter_caps{origin_host = {OH,PeerOH}, origin_realm = {OR,_}} = Caps,
 	#'AAR'{'Session-Id' = SessionId,
            'Auth-Application-Id' = AuthAppId,
            'Auth-Request-Type' = AuthReqType,
@@ -119,6 +119,15 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
            'Service-Selection' = [Apn],
            'MIP6-Agent-Info' = AgentInfoOpt,
            'MIP6-Feature-Vector' = Mip6FeatureVectorOpt } = Req,
+    case aaa_ue_fsm:usable_mip6_agent_info(AgentInfoOpt) of
+    true -> ok;
+    false ->
+        %% Required only on the first AAR for an APN (TS 29.273 9.1.2.2.1);
+        %% the UE FSM knows whether the session is new and warns if so.
+        %% Logged here because only this module knows the PGW peer.
+        lager:info("S6b AAR from PGW ~p without usable MIP6-Agent-Info session_id=~p nai=~p apn=~p~n",
+                   [PeerOH, SessionId, NAI, Apn])
+    end,
     DiaRC = case acceptable_request_errors(Errors) of
     true ->
         Imsi = normalize_imsi(conv:nai_to_imsi(NAI)),
