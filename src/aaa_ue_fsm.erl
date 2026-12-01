@@ -757,7 +757,7 @@ state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _VNI
         DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
         {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
-state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt},
+state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt},
           #ue_fsm_data{access_sess_active = false} = Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_aar postponed until access auth completes SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
