@@ -120,6 +120,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
            'User-Name' = [NAI],
            'Service-Selection' = [Apn],
            'MIP6-Agent-Info' = AgentInfoOpt,
+           'Visited-Network-Identifier' = VNIOpt,
            'MIP6-Feature-Vector' = Mip6FeatureVectorOpt } = Req,
     case aaa_ue_fsm:usable_mip6_agent_info(AgentInfoOpt) of
     true -> ok;
@@ -135,7 +136,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
         Imsi = normalize_imsi(conv:nai_to_imsi(NAI)),
         case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
         Pid when is_pid(Pid) ->
-            case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}) of
+            case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt}) of
             ok ->
                 lager:debug("Waiting for S6b AAA~n", []),
                 receive

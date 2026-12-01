@@ -229,10 +229,10 @@ ev_rx_swx_rtr(Pid) ->
                 {error, Err}
         end.
 
-ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}) ->
-        lager:info("ue_fsm ev_rx_s6b_aar: ~p ~p ~p ~p ~p~n", [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt]),
+ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt}) ->
+        lager:info("ue_fsm ev_rx_s6b_aar: ~p ~p ~p ~p ~p ~p~n", [SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt]),
         try
-                gen_statem:call(Pid, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, ?TIMEOUT_VAL_WAIT_S6b_AAR_AUTH)
+                gen_statem:call(Pid, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt}, ?TIMEOUT_VAL_WAIT_S6b_AAR_AUTH)
         catch
         exit:Err ->
                 {error, Err}
@@ -372,7 +372,7 @@ pgw_sess_active(#ue_fsm_data{s6b_sessions = Sessions}) ->
 %% Each PDN connection over non-3GPP access is its own S6b session
 %% (TS 29.273 9.1.2.3.1) and PGW identities are stored per APN in the HSS
 %% (8.1.2.2.2.2), so S6b state is kept per S6b Session-Id.
-handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data) ->
+handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Data) ->
         case {maps:is_key(SessionId, Data#ue_fsm_data.s6b_sessions),
               usable_mip6_agent_info(AgentInfoOpt)} of
         {false, false} ->
@@ -386,7 +386,7 @@ handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, Mip6Featur
                               "PGW identity not stored on the HSS, check the PGW configuration "
                               "imsi=~p session_id=~p apn=~p agent_info=~p~n",
                               [Data#ue_fsm_data.imsi, SessionId, Apn, AgentInfoOpt]),
-                Session = #{apn => Apn, agent_info => AgentInfoOpt},
+                Session = #{apn => Apn, agent_info => AgentInfoOpt, vni => VNIOpt},
                 S6bAuthz = s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt),
                 aaa_diameter_s6b:tx_aa_answer(Pid, #epdg_dia_rc{result_code = 2001, s6b_authz = S6bAuthz}),
                 Data1 = Data#ue_fsm_data{s6b_sessions = maps:put(SessionId, Session, Data#ue_fsm_data.s6b_sessions),
@@ -398,10 +398,15 @@ handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, Mip6Featur
                 %% already authorized (the HSS absorbs unchanged identities). If
                 %% the update fails for an existing session, the session keeps its
                 %% previous PGW identity and the PGW gets the failure.
+                %% Visited-Network-Identifier as received (required with a
+                %% non-FQDN PGW identity, 9.1.2.2.1 / 8.1.2.2.2.1); the
+                %% Context-Identifier of the APN when the profile has one.
+                Extra = #{visited_network_identifier => VNIOpt,
+                          context_identifier => context_identifier_for(Apn, stored_user_data(Data))},
                 case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
                                                                 ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE',
-                                                                Apn, AgentInfoOpt) of
-                ok ->   Session = #{apn => Apn, agent_info => AgentInfoOpt},
+                                                                Apn, AgentInfoOpt, Extra) of
+                ok ->   Session = #{apn => Apn, agent_info => AgentInfoOpt, vni => VNIOpt},
                         Data1 = Data#ue_fsm_data{s6b_resp_pid = Pid,
                                                   s6b_pending = {SessionId, Session},
                                                   nai = NAI,
@@ -750,21 +755,21 @@ state_new({call, From}, {rx_access_auth_complete, AccessIf, Apn, _Result}, Data)
         {error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
         end;
 
-state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _Mip6FeatureVectorOpt}, #ue_fsm_data{access_if = undefined} = Data) ->
+state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _VNIOpt, _Mip6FeatureVectorOpt}, #ue_fsm_data{access_if = undefined} = Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_aar without active access auth, ~p~n", [Data]),
         DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
         {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
-state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt},
+state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt},
           #ue_fsm_data{access_sess_active = false} = Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_aar postponed until access auth completes SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
 
-state_new({call, From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+state_new({call, From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt}, Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_aar after access auth completed SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
-        handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data);
+        handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Data);
 
 %% S6b sessions can still exist here while the access is re-authenticated
 %% (state_authenticated hands a new access auth request to state_new).
@@ -830,7 +835,7 @@ state_wait_swx_maa({call, From}, {rx_swx_maa, Result}, Data) ->
                 {next_state, state_new, Data1, [{reply,From,ok}]}
         end;
 
-state_wait_swx_maa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+state_wait_swx_maa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt}, Data) ->
         lager:info("ue_fsm state_wait_swx_maa event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
@@ -889,7 +894,7 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                 end
         end;
 
-state_wait_swx_saa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+state_wait_swx_saa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt}, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
@@ -915,10 +920,10 @@ state_authenticated(enter, _OldState, Data) ->
                                   epdg_sess_active = EpdgSessActive},
         {keep_state, Data1};
 
-state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_s6b_aar SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
-        handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data);
+        handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Data);
 
 
 state_authenticated({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
@@ -1183,6 +1188,15 @@ apn_config_for(Apn, N3UA) ->
                 end
         end.
 
+%% Context-Identifier of the APN's own APN-Configuration; none for an APN only
+%% covered by the wildcard APN (its context does not identify this APN).
+context_identifier_for(Apn, N3UA) ->
+        case [Id || #'APN-Configuration'{'Service-Selection' = S, 'Context-Identifier' = Id}
+                        <- apn_configurations(N3UA), same_apn(S, Apn)] of
+        [Id | _] -> [Id];
+        [] -> []
+        end.
+
 trace_info([#'Non-3GPP-User-Data'{'Trace-Info' = TraceInfo} | _]) -> TraceInfo;
 trace_info(_) -> [].
 
@@ -1381,7 +1395,7 @@ s6b_aar_before_eap_success_is_postponed_test() ->
                             access_if = sta,
                             access_sess_active = false},
         Event = {rx_s6b_aar, "s6b;1", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-                 "internet", [], []},
+                 "internet", [], [], []},
         ?assertMatch({keep_state, Data, [postpone]},
                      state_new({call, {self(), make_ref()}}, Event, Data)).
 
@@ -1392,7 +1406,7 @@ s6b_aar_after_eap_success_is_processed_when_pgw_session_exists_test() ->
                             s6b_sessions = #{"s6b;1" => #{apn => "internet", agent_info => []}},
                             s6b_authz = #{non_3gpp_user_data => []}},
         Event = {rx_s6b_aar, "s6b;1", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-                 "internet", [], []},
+                 "internet", [], [], []},
         From = {self(), make_ref()},
         ?assertMatch({keep_state, Data, [{reply, From, ok}]},
                      state_new({call, From}, Event, Data)),
@@ -1415,7 +1429,7 @@ pgw_update_merge_keeps_existing_profile_when_hss_returns_empty_user_data_test() 
 
 s6b_aar_event() ->
         {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-         "internet", [], []}.
+         "internet", [], [], []}.
 
 access_auth_request_event() ->
         {rx_access_auth_request, swm, s2b, "epdg.localdomain", "sess;1",
@@ -1602,21 +1616,23 @@ expect_swx_call() ->
         after 200 -> no_swx_call
         end.
 
-ims_session() -> #{apn => "ims", agent_info => []}.
+ims_session() -> #{apn => "ims", agent_info => [], vni => []}.
 pgw_agent_info() ->
         [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}]}].
 
-internet_session() -> #{apn => "internet", agent_info => pgw_agent_info()}.
+internet_session() -> #{apn => "internet", agent_info => pgw_agent_info(), vni => []}.
 
 aar_for_second_pdn_connection_sends_pgw_update_test() ->
         with_fake_swx(fun() ->
                 Data = authenticated_data(),
                 From = {self(), make_ref()},
                 Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-                      "internet", pgw_agent_info(), []},
+                      "internet", pgw_agent_info(), [], []},
                 {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
                         state_authenticated({call, From}, Ev, Data),
-                ?assertEqual({sar, {"311435300070580", 13, "internet", pgw_agent_info()}}, expect_swx_call()),
+                ?assertEqual({sar, {"311435300070580", 13, "internet", pgw_agent_info(),
+                                    #{visited_network_identifier => [], context_identifier => []}}},
+                             expect_swx_call()),
                 ?assertEqual({"s6b;2", internet_session()}, Data1#ue_fsm_data.s6b_pending),
                 ?assertEqual(Data#ue_fsm_data.s6b_sessions, Data1#ue_fsm_data.s6b_sessions),
                 %% the access APN is not overwritten by the S6b APN
@@ -1655,7 +1671,7 @@ last_s6b_str_without_access_session_deregisters_test() ->
                 From = {self(), make_ref()},
                 {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
                         state_authenticated({call, From}, {rx_s6b_str, "s6b;2"}, Data),
-                ?assertMatch({sar, {"311435300070580", 5, _, []}}, expect_swx_call()),
+                ?assertMatch({sar, {"311435300070580", 5, _, [], #{}}}, expect_swx_call()),
                 ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
                 ?assertEqual(self(), Data1#ue_fsm_data.s6b_resp_pid)
         end).
@@ -1677,12 +1693,12 @@ aar_without_mip6_agent_info_is_authorized_without_pgw_update_test() ->
                   fun(AgentInfo) ->
                           From = {self(), make_ref()},
                           Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-                                "internet", AgentInfo, []},
+                                "internet", AgentInfo, [], []},
                           {keep_state, Data1, [{reply, From, ok}]} =
                                   state_authenticated({call, From}, Ev, Data),
                           ?assertEqual(no_swx_call, expect_swx_call()),
                           ?assertMatch(#epdg_dia_rc{result_code = 2001}, expect_s6b_aaa()),
-                          ?assertEqual(#{apn => "internet", agent_info => AgentInfo},
+                          ?assertEqual(#{apn => "internet", agent_info => AgentInfo, vni => []},
                                        maps:get("s6b;2", Data1#ue_fsm_data.s6b_sessions)),
                           ?assertEqual(undefined, Data1#ue_fsm_data.s6b_pending)
                   end,
@@ -1703,11 +1719,13 @@ aar_on_existing_session_sends_pgw_update_test() ->
                 From = {self(), make_ref()},
                 NewAgentInfo = [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,2}]}],
                 Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
-                      "internet", NewAgentInfo, []},
+                      "internet", NewAgentInfo, [], []},
                 {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
                         state_authenticated({call, From}, Ev, Data),
-                ?assertEqual({sar, {"311435300070580", 13, "internet", NewAgentInfo}}, expect_swx_call()),
-                ?assertEqual({"s6b;2", #{apn => "internet", agent_info => NewAgentInfo}},
+                ?assertEqual({sar, {"311435300070580", 13, "internet", NewAgentInfo,
+                                    #{visited_network_identifier => [], context_identifier => []}}},
+                             expect_swx_call()),
+                ?assertEqual({"s6b;2", #{apn => "internet", agent_info => NewAgentInfo, vni => []}},
                              Data1#ue_fsm_data.s6b_pending)
         end).
 
@@ -1735,6 +1753,31 @@ pgw_update_failure_on_existing_session_keeps_session_test() ->
         ?assertEqual(#{"s6b;2" => internet_session()}, Data1#ue_fsm_data.s6b_sessions),
         ?assertEqual(undefined, Data1#ue_fsm_data.s6b_pending),
         ?assertMatch(#epdg_dia_rc{result_code = 5012}, expect_s6b_aaa()).
+
+aar_forwards_vni_and_context_identifier_in_pgw_update_test() ->
+        with_fake_swx(fun() ->
+                Data = (authenticated_data())#ue_fsm_data{
+                         s6b_authz = #{non_3gpp_user_data => n3ua([ims_config([]), internet_config([])])}},
+                From = {self(), make_ref()},
+                AgentInfo = [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}]}],
+                Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+                      "internet", AgentInfo, [<<"mnc435.mcc311.3gppnetwork.org">>], []},
+                {next_state, state_authenticated_wait_swx_saa, Data1, _} =
+                        state_authenticated({call, From}, Ev, Data),
+                ?assertEqual({sar, {"311435300070580", 13, "internet", AgentInfo,
+                                    #{visited_network_identifier => [<<"mnc435.mcc311.3gppnetwork.org">>],
+                                      context_identifier => [2]}}},
+                             expect_swx_call()),
+                {"s6b;2", Session} = Data1#ue_fsm_data.s6b_pending,
+                ?assertEqual([<<"mnc435.mcc311.3gppnetwork.org">>], maps:get(vni, Session))
+        end).
+
+context_identifier_only_for_the_apns_own_configuration_test() ->
+        Wildcard = (ims_config([]))#'APN-Configuration'{'Service-Selection' = "*", 'Context-Identifier' = 9},
+        N3UA = n3ua([ims_config([]), Wildcard]),
+        ?assertEqual([1], context_identifier_for("ims", N3UA)),
+        ?assertEqual([], context_identifier_for("internet", N3UA)),
+        ?assertEqual([], context_identifier_for("ims", [])).
 
 s6b_str_for_unknown_session_is_rejected_test() ->
         Data = authenticated_data(),

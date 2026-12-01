@@ -51,7 +51,7 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -export([code_change/3]).
 -export([multimedia_auth_request/6, multimedia_auth_request/7]).
--export([server_assignment_request/4]).
+-export([server_assignment_request/4, server_assignment_request/5]).
 -export([test/0, test/1]).
 
 %% Diameter Application Definitions
@@ -136,8 +136,13 @@ multimedia_auth_request(IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, Authoriz
                                  AuthContextOpt}}).
 % APN is optional and should be []
 server_assignment_request(IMSI, Type, APN, AgentInfoOpt) ->
+    server_assignment_request(IMSI, Type, APN, AgentInfoOpt, #{}).
+
+% Extra: optional AVPs for SAR PGW_UPDATE (TS 29.273 8.1.2.2.2.1):
+%   visited_network_identifier => [VNI], context_identifier => [Id]
+server_assignment_request(IMSI, Type, APN, AgentInfoOpt, Extra) ->
     gen_server:call(?SERVER,
-                          {sar, {IMSI, Type, APN, AgentInfoOpt}}).
+                          {sar, {IMSI, Type, APN, AgentInfoOpt, Extra}}).
 
 % AuthorizationOpt becomes SIP-Authorization: [] for a normal authentication,
 % RAND || AUTS (30 bytes) for a re-synchronisation (TS 29.273 clause 8.2.2.1);
@@ -194,8 +199,8 @@ handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, Authorization
             {reply, {error, Err}, State}
     end;
 
-handle_call({sar, {IMSI, Type, APN, AgentInfoOpt}}, {Pid, _Tag} = _From, State) ->
-    lager:debug("SWx Tx SAR Imsi=~p Type=~p APN=~p AgentInfoOpt=~p ~n", [IMSI, Type, APN, AgentInfoOpt]),
+handle_call({sar, {IMSI, Type, APN, AgentInfoOpt, Extra}}, {Pid, _Tag} = _From, State) ->
+    lager:debug("SWx Tx SAR Imsi=~p Type=~p APN=~p AgentInfoOpt=~p Extra=~p~n", [IMSI, Type, APN, AgentInfoOpt, Extra]),
     SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, origin_host, ?ENV_DEFAULT_ORIG_HOST)),
     SAR = #'SAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
                     'Vendor-Id'           = ?VENDOR_ID_3GPP,
@@ -205,7 +210,9 @@ handle_call({sar, {IMSI, Type, APN, AgentInfoOpt}}, {Pid, _Tag} = _From, State) 
                  'Auth-Session-State' = 1,
                  'Server-Assignment-Type' = Type,
                  'Service-Selection' = [APN],
-                 'MIP6-Agent-Info' = AgentInfoOpt
+                 'MIP6-Agent-Info' = AgentInfoOpt,
+                 'Visited-Network-Identifier' = maps:get(visited_network_identifier, Extra, []),
+                 'Context-Identifier' = maps:get(context_identifier, Extra, [])
                 },
     Ret = diameter_call(SAR, Pid, State),
     case Ret of

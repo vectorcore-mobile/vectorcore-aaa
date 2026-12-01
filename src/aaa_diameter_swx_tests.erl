@@ -227,3 +227,28 @@ maa_failure_without_aaa_server_name_has_no_aaa_on_record_test() ->
                  'Auth-Session-State' = 1, 'Result-Code' = [5012]},
     aaa_diameter_swx_cb:handle_answer(#diameter_packet{msg = MAA, errors = []}, mar(), svc, peer, Fsm),
     ?assertEqual({rx_swx_maa, {error, #epdg_dia_rc{result_code = 5012}}}, expect_fsm_call()).
+
+%% SAR PGW_UPDATE with Visited-Network-Identifier and Context-Identifier
+%% (TS 29.273 8.1.2.2.2.1 Table /1) encodes and decodes.
+encode_sar_pgw_update_with_vni_and_context_identifier_test() ->
+    Vendor = #'Vendor-Specific-Application-Id'{'Vendor-Id' = 10415,
+                                               'Auth-Application-Id' = [16777265]},
+    SAR = #'SAR'{'Session-Id' = "session",
+                 'Origin-Host' = "aaa.localdomain",
+                 'Origin-Realm' = "localdomain",
+                 'Destination-Realm' = "localdomain",
+                 'Vendor-Specific-Application-Id' = Vendor,
+                 'Auth-Session-State' = 1,
+                 'User-Name' = "311435300070580",
+                 'Server-Assignment-Type' = 13,
+                 'Service-Selection' = ["internet"],
+                 'MIP6-Agent-Info' = [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}]}],
+                 'Visited-Network-Identifier' = [<<"mnc435.mcc311.3gppnetwork.org">>],
+                 'Context-Identifier' = [2]},
+    Hdr = #diameter_header{version = 1, end_to_end_id = 23, hop_by_hop_id = 42},
+    #diameter_packet{bin = Bin} =
+        diameter_codec:encode(diameter_3gpp_ts29_273_swx, #diameter_packet{header = Hdr, msg = SAR}),
+    #diameter_packet{msg = Decoded, errors = []} = diameter_codec:decode(diameter_3gpp_ts29_273_swx, Bin),
+    [VNI] = Decoded#'SAR'.'Visited-Network-Identifier',
+    ?assertEqual(<<"mnc435.mcc311.3gppnetwork.org">>, iolist_to_binary(VNI)),
+    ?assertEqual([2], Decoded#'SAR'.'Context-Identifier').
