@@ -52,7 +52,7 @@
          ev_rx_swm_reauth_answer/2, ev_rx_swm_auth_request/1,
          ev_rx_swm_str/1, ev_rx_swm_asa/1,
          ev_rx_swx_maa/2, ev_rx_swx_saa/2, ev_rx_swx_ppr/2, ev_rx_swx_rtr/1,
-         ev_rx_s6b_aar/2, ev_rx_s6b_str/1, ev_rx_s6b_raa/2, ev_rx_s6b_asa/2]).
+         ev_rx_s6b_aar/2, ev_rx_s6b_str/2, ev_rx_s6b_raa/2, ev_rx_s6b_asa/2]).
 -export([state_new/3,
          state_wait_swx_maa/3,
          state_wait_swx_saa/3,
@@ -80,11 +80,15 @@
 	        access_auth_final = false  :: boolean(),
 	        access_sess_active = false :: boolean(),
 	        epdg_sess_active = false   :: boolean(),
-	        pgw_sess_active  = false   :: boolean(),
 	        access_auth_identity        :: binary() | undefined,
 	        access_auth_tuple          :: #epdg_auth_tuple{} | undefined,
 	        access_auth_keying_material = #{} :: map(),
-	        s6b_resp_pid               :: pid(),
+	        s6b_resp_pid               :: pid() | undefined,
+	        %% Active S6b sessions (one per PDN connection, TS 29.273 9.1.2.3.1),
+	        %% keyed by the S6b Session-Id: #{apn => APN, agent_info => MIP6-Agent-Info}.
+	        s6b_sessions = #{}         :: map(),
+	        %% S6b AAR waiting for its SAR PGW_UPDATE answer: {SessionId, Session}.
+	        s6b_pending                :: {term(), map()} | undefined,
 	        s6b_authz = #{}            :: map()
 	        }).
 
@@ -223,12 +227,10 @@ ev_rx_swx_rtr(Pid) ->
                 {error, Err}
         end.
 
-ev_rx_s6b_aar(Pid, {NAI, Apn, AgentInfoOpt}) ->
-        ev_rx_s6b_aar(Pid, {NAI, Apn, AgentInfoOpt, []});
-ev_rx_s6b_aar(Pid, {NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}) ->
-        lager:info("ue_fsm ev_rx_s6b_aar: ~p ~p ~p ~p~n", [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt]),
+ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}) ->
+        lager:info("ue_fsm ev_rx_s6b_aar: ~p ~p ~p ~p ~p~n", [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt]),
         try
-                gen_statem:call(Pid, {rx_s6b_aar, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, ?TIMEOUT_VAL_WAIT_S6b_AAR_AUTH)
+                gen_statem:call(Pid, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, ?TIMEOUT_VAL_WAIT_S6b_AAR_AUTH)
         catch
         exit:Err ->
                 {error, Err}
@@ -252,10 +254,10 @@ ev_rx_s6b_asa(Pid, Result) ->
                 {error, Err}
         end.
 
-ev_rx_s6b_str(Pid) ->
-        lager:info("ue_fsm ev_rx_s6b_str~n", []),
+ev_rx_s6b_str(Pid, SessionId) ->
+        lager:info("ue_fsm ev_rx_s6b_str: ~p~n", [SessionId]),
         try
-                gen_statem:call(Pid, rx_s6b_str)
+                gen_statem:call(Pid, {rx_s6b_str, SessionId})
         catch
         exit:Err ->
                 {error, Err}
@@ -351,18 +353,25 @@ merge_s6b_authz_field(non_3gpp_user_data, [], Acc) ->
 merge_s6b_authz_field(Key, Value, Acc) ->
         maps:put(Key, Value, Acc).
 
-handle_s6b_aar({Pid, _Tag} = From, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data) ->
-        %% TODO: Actually here we'd need to send SAR based on whether
-        %% PGW Address changed in AgentInfoOpt, which for sure didn't in
-        %% current status of vectorcore-aaa...
-        case Data#ue_fsm_data.pgw_sess_active of
+pgw_sess_active(#ue_fsm_data{s6b_sessions = Sessions}) ->
+        map_size(Sessions) > 0.
+
+%% Each PDN connection over non-3GPP access is its own S6b session
+%% (TS 29.273 9.1.2.3.1) and PGW identities are stored per APN in the HSS
+%% (8.1.2.2.2.2), so S6b state is kept per S6b Session-Id.
+handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data) ->
+        %% TODO: an AAR on an already authorized S6b session is answered
+        %% locally; TS 29.273 9.1.2.2.3 wants the PGW identity updated on the
+        %% HSS for every successful authorization.
+        case maps:is_key(SessionId, Data#ue_fsm_data.s6b_sessions) of
         false ->
                 case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
                                                                 ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE',
                                                                 Apn, AgentInfoOpt) of
-                ok ->   Data1 = Data#ue_fsm_data{s6b_resp_pid = Pid,
+                ok ->   Session = #{apn => Apn, agent_info => AgentInfoOpt},
+                        Data1 = Data#ue_fsm_data{s6b_resp_pid = Pid,
+                                                  s6b_pending = {SessionId, Session},
                                                   nai = NAI,
-                                                  apn = Apn,
                                                   s6b_authz = s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt)},
                         {next_state, state_authenticated_wait_swx_saa, Data1, [{reply,From,ok}]};
                 {error, Err} -> {keep_state, Data, [{reply,From,{error, Err}}]}
@@ -707,26 +716,37 @@ state_new({call, From}, {rx_access_auth_complete, AccessIf, Apn, _Result}, Data)
         {error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
         end;
 
-state_new({call, From}, {rx_s6b_aar, _NAI, _Apn, _AgentInfoOpt, _Mip6FeatureVectorOpt}, #ue_fsm_data{access_if = undefined} = Data) ->
+state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _Mip6FeatureVectorOpt}, #ue_fsm_data{access_if = undefined} = Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_aar without active access auth, ~p~n", [Data]),
         DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
         {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
-state_new({call, _From}, {rx_s6b_aar, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt},
+state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt},
           #ue_fsm_data{access_sess_active = false} = Data) ->
-        lager:info("ue_fsm state_new event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+        lager:info("ue_fsm state_new event=rx_s6b_aar postponed until access auth completes SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
+                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
 
-state_new({call, From}, {rx_s6b_aar, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
-        lager:info("ue_fsm state_new event=rx_s6b_aar after access auth completed NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
-        handle_s6b_aar(From, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data);
+state_new({call, From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+        lager:info("ue_fsm state_new event=rx_s6b_aar after access auth completed SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
+                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+        handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data);
 
-state_new({call, From}, rx_s6b_str, Data) ->
-        lager:info("ue_fsm state_new event=rx_s6b_str without active S6b session, ~p~n", [Data]),
-        DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
-        {keep_state, Data, [{reply,From,{error, DiaRC}}]};
+%% S6b sessions can still exist here while the access is re-authenticated
+%% (state_authenticated hands a new access auth request to state_new).
+state_new({call, From}, {rx_s6b_str, SessionId}, Data) ->
+        case maps:take(SessionId, Data#ue_fsm_data.s6b_sessions) of
+        {Session, Rest} ->
+                lager:info("ue_fsm state_new event=rx_s6b_str SessionId=~p apn=~p: S6b session released, ~p~n",
+                           [SessionId, maps:get(apn, Session), Data]),
+                {keep_state, Data#ue_fsm_data{s6b_sessions = Rest},
+                 [{reply,From,{ok, #epdg_dia_rc{result_code = 2001}}}]};
+        error ->
+                lager:info("ue_fsm state_new event=rx_s6b_str SessionId=~p without active S6b session, ~p~n",
+                           [SessionId, Data]),
+                DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
+                {keep_state, Data, [{reply,From,{error, DiaRC}}]}
+        end;
 
 %% Reached when an access STR was postponed while waiting for an SWx answer
 %% and the user ended up unregistered (failed authentication or completed
@@ -776,15 +796,10 @@ state_wait_swx_maa({call, From}, {rx_swx_maa, Result}, Data) ->
                 {next_state, state_new, Data1, [{reply,From,ok}]}
         end;
 
-state_wait_swx_maa({call, _From}, {rx_s6b_aar, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+state_wait_swx_maa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
         lager:info("ue_fsm state_wait_swx_maa event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
-
-state_wait_swx_maa({call, From}, rx_s6b_str, Data) ->
-        lager:info("ue_fsm state_wait_swx_maa event=rx_s6b_str without active S6b session, ~p~n", [Data]),
-        DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
-        {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
 state_wait_swx_maa({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_wait_swx_maa event=rx_swx_rtr ~p~n", [Data]),
@@ -836,15 +851,10 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                 end
         end;
 
-state_wait_swx_saa({call, _From}, {rx_s6b_aar, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+state_wait_swx_saa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
-
-state_wait_swx_saa({call, From}, rx_s6b_str, Data) ->
-        lager:info("ue_fsm state_wait_swx_saa event=rx_s6b_str without active S6b session, ~p~n", [Data]),
-        DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
-        {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
 state_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_swx_rtr ~p~n", [Data]),
@@ -867,16 +877,16 @@ state_authenticated(enter, _OldState, Data) ->
                                   epdg_sess_active = EpdgSessActive},
         {keep_state, Data1};
 
-state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_s6b_aar NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
-        handle_s6b_aar(From, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data);
+state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}, Data) ->
+        lager:info("ue_fsm state_authenticated event=rx_s6b_aar SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
+                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+        handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data);
 
 
 state_authenticated({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_session_termination access_if=~p, ~p~n",
                    [AccessIf, Data]),
-        case {Data#ue_fsm_data.access_sess_active, Data#ue_fsm_data.pgw_sess_active} of
+        case {Data#ue_fsm_data.access_sess_active, pgw_sess_active(Data)} of
         {false, _} -> %% The access session is not active...
                 DiaRC = 5002, %% UNKNOWN_SESSION_ID
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]};
@@ -895,26 +905,33 @@ state_authenticated({call, From}, {rx_access_session_termination, AccessIf}, Dat
                 end
         end;
 
-state_authenticated({call, {Pid, _Tag} = From}, rx_s6b_str, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_s6b_str, ~p~n", [Data]),
-        case {Data#ue_fsm_data.pgw_sess_active, Data#ue_fsm_data.access_sess_active} of
-        {false, _} -> %% The S6b session is not active...
+%% TS 29.273 9.1.2.3.3: release only the S6b session named by the STR.
+state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) ->
+        lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p, ~p~n", [SessionId, Data]),
+        case maps:take(SessionId, Data#ue_fsm_data.s6b_sessions) of
+        error -> %% The S6b session is not active...
                 DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]};
-        {true, true} -> %% The other session is still active, no need to send SAR Type=USER_DEREGISTRATION
-                lager:info("ue_fsm state_authenticated event=rx_s6b_str: ePDG session still active, skip updating the HSS~n", []),
-                Data1 = Data#ue_fsm_data{pgw_sess_active = false},
-                DiaRC = #epdg_dia_rc{result_code = 2001}, %% SUCCESS
-                {keep_state, Data1, [{reply,From,{ok, DiaRC}}]};
-        {true, false} -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
-                case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
-                                                                ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
-                                                                Data#ue_fsm_data.apn, []) of
-                ok ->   Data1 = Data#ue_fsm_data{s6b_resp_pid = Pid},
-                        {next_state, state_authenticated_wait_swx_saa, Data1, [{reply,From,ok}]};
-                {error, _Err} ->
-                        DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
-                        {keep_state, Data, [{reply,From,{error, DiaRC}}]}
+        {Session, Rest} ->
+                Data1 = Data#ue_fsm_data{s6b_sessions = Rest},
+                case map_size(Rest) > 0 orelse Data#ue_fsm_data.access_sess_active of
+                true -> %% Other sessions are still active, no need to send SAR Type=USER_DEREGISTRATION
+                        lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p apn=~p: "
+                                   "other S6b sessions=~p access_sess_active=~p, skip updating the HSS~n",
+                                   [SessionId, maps:get(apn, Session), map_size(Rest),
+                                    Data#ue_fsm_data.access_sess_active]),
+                        DiaRC = #epdg_dia_rc{result_code = 2001}, %% SUCCESS
+                        {keep_state, Data1, [{reply,From,{ok, DiaRC}}]};
+                false -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
+                        case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
+                                                                        ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
+                                                                        Data#ue_fsm_data.apn, []) of
+                        ok ->   Data2 = Data1#ue_fsm_data{s6b_resp_pid = Pid},
+                                {next_state, state_authenticated_wait_swx_saa, Data2, [{reply,From,ok}]};
+                        {error, _Err} ->
+                                DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
+                                {keep_state, Data1, [{reply,From,{error, DiaRC}}]}
+                        end
                 end
         end;
 
@@ -953,7 +970,7 @@ state_authenticated({call, From}, {rx_s6b_raa, Result}, Data) ->
 
 state_authenticated({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_swx_rtr ~p~n", [Data]),
-        case {Data#ue_fsm_data.pgw_sess_active, Data#ue_fsm_data.access_sess_active} of
+        case {pgw_sess_active(Data), Data#ue_fsm_data.access_sess_active} of
         {true, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]};
         {false, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]} %% TODO: proper state for s6b
         end;
@@ -986,7 +1003,7 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                         {next_state, state_new, Data1, [{reply,From,ok}]};
                 _ -> %% S6b initiated
                         aaa_diameter_s6b:tx_st_answer(Data#ue_fsm_data.s6b_resp_pid, DiaRC),
-                        Data1 = Data#ue_fsm_data{pgw_sess_active = false, s6b_resp_pid = undefined},
+                        Data1 = Data#ue_fsm_data{s6b_resp_pid = undefined},
                         {next_state, state_new, Data1, [{reply,From,ok}]}
                 end
         end;
@@ -1005,22 +1022,24 @@ state_authenticated_wait_swx_saa(internal, {rx_swx_ppr, _}, _Data) ->
 %% Only a successful update authorizes the PGW session and merges the profile
 %% returned by the HSS; on failure the PGW session stays inactive and the
 %% stored profile is kept.
-handle_pgw_update_saa({ok, _SAType, ResInfo}, Data) ->
+handle_pgw_update_saa({ok, _SAType, ResInfo}, #ue_fsm_data{s6b_pending = {SessionId, Session}} = Data) ->
         S6bAuthz = merge_s6b_authz(Data#ue_fsm_data.s6b_authz, ResInfo),
         aaa_diameter_s6b:tx_aa_answer(Data#ue_fsm_data.s6b_resp_pid,
                                        #epdg_dia_rc{result_code = 2001, s6b_authz = S6bAuthz}),
-        Data#ue_fsm_data{pgw_sess_active = true,
+        Data#ue_fsm_data{s6b_sessions = maps:put(SessionId, Session, Data#ue_fsm_data.s6b_sessions),
+                         s6b_pending = undefined,
                          s6b_resp_pid = undefined,
                          s6b_authz = S6bAuthz};
-handle_pgw_update_saa({error, _SAType, SwxDiaRC}, Data) ->
+handle_pgw_update_saa({error, _SAType, SwxDiaRC}, #ue_fsm_data{s6b_pending = {SessionId, Session}} = Data) ->
         S6bDiaRC = s6b_dia_rc_from_swx_error(SwxDiaRC),
-        lager:error("S6b authorization failed: SWx SAR PGW_UPDATE rejected imsi=~p apn=~p "
+        lager:error("S6b authorization failed: SWx SAR PGW_UPDATE rejected imsi=~p session_id=~p apn=~p "
                     "swx_vendor_id=~p swx_result_code=~p s6b_result_code=~p~n",
-                    [Data#ue_fsm_data.imsi, Data#ue_fsm_data.apn,
+                    [Data#ue_fsm_data.imsi, SessionId, maps:get(apn, Session),
                      SwxDiaRC#epdg_dia_rc.vendor_id, SwxDiaRC#epdg_dia_rc.result_code,
                      S6bDiaRC#epdg_dia_rc.result_code]),
         aaa_diameter_s6b:tx_aa_answer(Data#ue_fsm_data.s6b_resp_pid, S6bDiaRC),
-        Data#ue_fsm_data{s6b_resp_pid = undefined}.
+        Data#ue_fsm_data{s6b_pending = undefined,
+                         s6b_resp_pid = undefined}.
 
 %% The S6b AAA carries only a base Result-Code. A base Result-Code from the HSS
 %% (e.g. DIAMETER_UNABLE_TO_COMPLY, also used when the HSS does not answer) is
@@ -1237,7 +1256,7 @@ s6b_aar_before_eap_success_is_postponed_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580",
                             access_if = sta,
                             access_sess_active = false},
-        Event = {rx_s6b_aar, "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+        Event = {rx_s6b_aar, "s6b;1", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
                  "internet", [], []},
         ?assertMatch({keep_state, Data, [postpone]},
                      state_new({call, {self(), make_ref()}}, Event, Data)).
@@ -1246,9 +1265,9 @@ s6b_aar_after_eap_success_is_processed_when_pgw_session_exists_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580",
                             access_if = sta,
                             access_sess_active = true,
-                            pgw_sess_active = true,
+                            s6b_sessions = #{"s6b;1" => #{apn => "internet", agent_info => []}},
                             s6b_authz = #{non_3gpp_user_data => []}},
-        Event = {rx_s6b_aar, "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+        Event = {rx_s6b_aar, "s6b;1", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
                  "internet", [], []},
         From = {self(), make_ref()},
         ?assertMatch({keep_state, Data, [{reply, From, ok}]},
@@ -1271,7 +1290,7 @@ pgw_update_merge_keeps_existing_profile_when_hss_returns_empty_user_data_test() 
         ?assertEqual([0], maps:get(an_trusted, Merged)).
 
 s6b_aar_event() ->
-        {rx_s6b_aar, "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+        {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
          "internet", [], []}.
 
 access_auth_request_event() ->
@@ -1283,7 +1302,7 @@ authenticated_data() ->
         #ue_fsm_data{imsi = "311435300070580",
                      access_if = swm,
                      access_sess_active = true,
-                     pgw_sess_active = true}.
+                     s6b_sessions = #{"s6b;1" => #{apn => "ims", agent_info => []}}}.
 
 state_changing_events_are_postponed_while_sar_outstanding_test() ->
         Data = authenticated_data(),
@@ -1293,7 +1312,7 @@ state_changing_events_are_postponed_while_sar_outstanding_test() ->
                   ?assertEqual({keep_state, Data, [postpone]},
                                state_authenticated_wait_swx_saa({call, From}, Ev, Data))
           end,
-          [s6b_aar_event(), rx_s6b_str, {rx_access_session_termination, swm},
+          [s6b_aar_event(), {rx_s6b_str, "s6b;1"}, {rx_access_session_termination, swm},
            access_auth_request_event()]).
 
 answers_are_acknowledged_while_sar_outstanding_test() ->
@@ -1322,9 +1341,10 @@ access_str_is_postponed_while_registration_sar_outstanding_test() ->
                      state_wait_swx_saa({call, From}, {rx_access_session_termination, swm}, Data)),
         ?assertEqual({keep_state, Data, [postpone]},
                      state_wait_swx_saa({call, From}, access_auth_request_event(), Data)),
-        %% S6b STR keeps its explicit answer: no S6b session exists yet.
-        ?assertMatch({keep_state, Data, [{reply, From, {error, #epdg_dia_rc{result_code = 5002}}}]},
-                     state_wait_swx_saa({call, From}, rx_s6b_str, Data)).
+        %% S6b STR too: it is answered by the state the SAA leads to, which
+        %% knows whether the S6b session exists.
+        ?assertEqual({keep_state, Data, [postpone]},
+                     state_wait_swx_saa({call, From}, {rx_s6b_str, "s6b;1"}, Data)).
 
 access_str_is_postponed_while_mar_outstanding_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
@@ -1364,8 +1384,8 @@ pgw_update_pending_data() ->
                      apn = "ims",
                      access_if = swm,
                      access_sess_active = true,
-                     pgw_sess_active = false,
                      s6b_resp_pid = self(),
+                     s6b_pending = {"s6b;1", #{apn => "ims", agent_info => []}},
                      s6b_authz = #{non_3gpp_user_data => non_3gpp_user_data()}}.
 
 expect_s6b_aaa() ->
@@ -1380,7 +1400,8 @@ pgw_update_success_activates_pgw_session_test() ->
         Result = {ok, 13, #{non_3gpp_user_data => []}},
         {next_state, state_authenticated, Data1, [{reply, From, ok}]} =
                 state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data),
-        ?assertEqual(true, Data1#ue_fsm_data.pgw_sess_active),
+        ?assertEqual(#{"s6b;1" => #{apn => "ims", agent_info => []}}, Data1#ue_fsm_data.s6b_sessions),
+        ?assertEqual(undefined, Data1#ue_fsm_data.s6b_pending),
         ?assertEqual(undefined, Data1#ue_fsm_data.s6b_resp_pid),
         #epdg_dia_rc{result_code = RC, s6b_authz = Authz} = expect_s6b_aaa(),
         ?assertEqual(2001, RC),
@@ -1394,7 +1415,8 @@ pgw_update_failure_does_not_activate_pgw_session_test() ->
         SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5003},
         {next_state, state_authenticated, Data1, [{reply, From, ok}]} =
                 state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {error, 13, SwxDiaRC}}, Data),
-        ?assertEqual(false, Data1#ue_fsm_data.pgw_sess_active),
+        ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
+        ?assertEqual(undefined, Data1#ue_fsm_data.s6b_pending),
         ?assertEqual(undefined, Data1#ue_fsm_data.s6b_resp_pid),
         ?assertEqual(Data#ue_fsm_data.s6b_authz, Data1#ue_fsm_data.s6b_authz),
         ?assertMatch(#epdg_dia_rc{vendor_id = undefined, result_code = 5003}, expect_s6b_aaa()).
@@ -1412,6 +1434,112 @@ pgw_update_failure_maps_swx_code_to_s6b_result_code_test() ->
         ?assertEqual(#epdg_dia_rc{result_code = 5012},
                      s6b_dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined,
                                                             result_code = 5012})).
+
+%% Stand-in for the aaa_diameter_swx gen_server: answers every call with ok
+%% and forwards the request to the test process.
+with_fake_swx(Fun) ->
+        Parent = self(),
+        Fake = spawn(fun Loop() ->
+                             receive
+                             {'$gen_call', From, Req} ->
+                                     gen_server:reply(From, ok),
+                                     Parent ! {swx_call, Req},
+                                     Loop();
+                             stop -> ok
+                             end
+                     end),
+        true = register(aaa_diameter_swx, Fake),
+        try Fun()
+        after
+                unregister(aaa_diameter_swx),
+                Fake ! stop
+        end.
+
+expect_swx_call() ->
+        receive
+        {swx_call, Req} -> Req
+        after 200 -> no_swx_call
+        end.
+
+ims_session() -> #{apn => "ims", agent_info => []}.
+internet_session() -> #{apn => "internet", agent_info => [agent_info]}.
+
+aar_for_second_pdn_connection_sends_pgw_update_test() ->
+        with_fake_swx(fun() ->
+                Data = authenticated_data(),
+                From = {self(), make_ref()},
+                Ev = {rx_s6b_aar, "s6b;2", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
+                      "internet", [agent_info], []},
+                {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
+                        state_authenticated({call, From}, Ev, Data),
+                ?assertEqual({sar, {"311435300070580", 13, "internet", [agent_info]}}, expect_swx_call()),
+                ?assertEqual({"s6b;2", internet_session()}, Data1#ue_fsm_data.s6b_pending),
+                ?assertEqual(Data#ue_fsm_data.s6b_sessions, Data1#ue_fsm_data.s6b_sessions),
+                %% the access APN is not overwritten by the S6b APN
+                ?assertEqual(Data#ue_fsm_data.apn, Data1#ue_fsm_data.apn)
+        end).
+
+pgw_update_success_adds_second_s6b_session_test() ->
+        Data = (pgw_update_pending_data())#ue_fsm_data{s6b_sessions = #{"s6b;1" => ims_session()},
+                                                       s6b_pending = {"s6b;2", internet_session()}},
+        From = {self(), make_ref()},
+        {next_state, state_authenticated, Data1, _} =
+                state_authenticated_wait_swx_saa({call, From},
+                                                 {rx_swx_saa, {ok, 13, #{non_3gpp_user_data => []}}}, Data),
+        ?assertEqual(#{"s6b;1" => ims_session(), "s6b;2" => internet_session()},
+                     Data1#ue_fsm_data.s6b_sessions),
+        ?assertMatch(#epdg_dia_rc{result_code = 2001}, expect_s6b_aaa()).
+
+two_s6b_sessions_data() ->
+        (authenticated_data())#ue_fsm_data{access_sess_active = false,
+                                           s6b_sessions = #{"s6b;1" => ims_session(),
+                                                            "s6b;2" => internet_session()}}.
+
+s6b_str_releases_only_its_own_session_test() ->
+        with_fake_swx(fun() ->
+                Data = two_s6b_sessions_data(),
+                From = {self(), make_ref()},
+                {keep_state, Data1, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
+                        state_authenticated({call, From}, {rx_s6b_str, "s6b;1"}, Data),
+                ?assertEqual(#{"s6b;2" => internet_session()}, Data1#ue_fsm_data.s6b_sessions),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+last_s6b_str_without_access_session_deregisters_test() ->
+        with_fake_swx(fun() ->
+                Data = (two_s6b_sessions_data())#ue_fsm_data{s6b_sessions = #{"s6b;2" => internet_session()}},
+                From = {self(), make_ref()},
+                {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
+                        state_authenticated({call, From}, {rx_s6b_str, "s6b;2"}, Data),
+                ?assertMatch({sar, {"311435300070580", 5, _, []}}, expect_swx_call()),
+                ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
+                ?assertEqual(self(), Data1#ue_fsm_data.s6b_resp_pid)
+        end).
+
+s6b_str_with_access_session_active_does_not_signal_hss_test() ->
+        with_fake_swx(fun() ->
+                Data = authenticated_data(),
+                From = {self(), make_ref()},
+                {keep_state, Data1, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
+                        state_authenticated({call, From}, {rx_s6b_str, "s6b;1"}, Data),
+                ?assertEqual(#{}, Data1#ue_fsm_data.s6b_sessions),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+s6b_str_for_unknown_session_is_rejected_test() ->
+        Data = authenticated_data(),
+        From = {self(), make_ref()},
+        ?assertEqual({keep_state, Data, [{reply, From, {error, #epdg_dia_rc{result_code = 5002}}}]},
+                     state_authenticated({call, From}, {rx_s6b_str, "s6b;unknown"}, Data)).
+
+s6b_str_in_state_new_releases_known_session_test() ->
+        Data = two_s6b_sessions_data(),
+        From = {self(), make_ref()},
+        {keep_state, Data1, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
+                state_new({call, From}, {rx_s6b_str, "s6b;1"}, Data),
+        ?assertEqual(#{"s6b;2" => internet_session()}, Data1#ue_fsm_data.s6b_sessions),
+        ?assertEqual({keep_state, Data1, [{reply, From, {error, #epdg_dia_rc{result_code = 5002}}}]},
+                     state_new({call, From}, {rx_s6b_str, "s6b;1"}, Data1)).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},

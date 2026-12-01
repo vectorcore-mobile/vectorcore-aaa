@@ -124,7 +124,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
         Imsi = normalize_imsi(conv:nai_to_imsi(NAI)),
         case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
         Pid when is_pid(Pid) ->
-            case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}) of
+            case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt}) of
             ok ->
                 lager:debug("Waiting for S6b AAA~n", []),
                 receive
@@ -174,7 +174,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
     PidRes = aaa_ue_fsm:get_pid_by_imsi(Imsi),
     case {acceptable_request_errors(Errors), PidRes} of
     {true, PidRes} when is_pid(PidRes) ->
-        case aaa_ue_fsm:ev_rx_s6b_str(PidRes) of
+        case aaa_ue_fsm:ev_rx_s6b_str(PidRes, SessionId) of
         ok ->
             lager:debug("Waiting for S6b STA~n", []),
             receive
