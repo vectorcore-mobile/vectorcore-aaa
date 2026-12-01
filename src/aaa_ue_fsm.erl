@@ -619,13 +619,10 @@ bandwidth_value([Value | _]) when is_integer(Value) -> Value;
 bandwidth_value(Value) when is_integer(Value) -> Value;
 bandwidth_value(_) -> undefined.
 
+%% One APN matching rule everywhere (also the S6b AAA): not case sensitive,
+%% Operator Identifier ignored (TS 23.003 clause 9).
 same_apn(ApnA, ApnB) ->
-	to_binary(ApnA) =:= to_binary(ApnB).
-
-to_binary(Value) when is_binary(Value) -> Value;
-to_binary(Value) when is_list(Value) -> list_to_binary(Value);
-to_binary(undefined) -> <<>>;
-to_binary(Value) -> list_to_binary(io_lib:format("~p", [Value])).
+	conv:same_apn(ApnA, ApnB).
 
 binary_len(Bin) when is_binary(Bin) ->
 	byte_size(Bin);
@@ -2035,6 +2032,23 @@ network_dereg_without_s6b_session_goes_on_at_once_test() ->
                              state_dereg_net_initiated_wait_s6b_asa(enter, state_authenticated, Data)),
                 ?assertEqual(no_s6b_call, expect_s6b_call())
         end).
+
+%% APN matching is the same as in the S6b AAA (conv:same_apn/2).
+dea_apn_profile_matches_apn_without_case_test() ->
+        {ok, Config, _} = select_apn_profile("IMS", n3ua([internet_config([#'AMBR'{'Max-Requested-Bandwidth-UL' = 1,
+                                                                                   'Max-Requested-Bandwidth-DL' = 2}]),
+                                                         hss_ims_config_with_pgw()])),
+        ?assertEqual(hss_ims_config_with_pgw(), Config).
+
+context_identifier_matches_apn_with_operator_identifier_test() ->
+        ?assertEqual([1], context_identifier_for("ims.mnc435.mcc311.gprs", n3ua([ims_config([])]))).
+
+ppr_change_detection_matches_session_apn_without_case_test() ->
+        %% the S6b session was set up for "IMS", the profile says "ims"
+        Data = (ppr_data(n3ua([ims_config([])])))#ue_fsm_data{
+                 apn = "other", s6b_sessions = #{"s6b;1" => #{apn => "IMS", agent_info => [], vni => []}}},
+        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+                     ppr_reauth(Data, n3ua([ims_config([])]), n3ua([ims_config(pgw_agent_info())]))).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
