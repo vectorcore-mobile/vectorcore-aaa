@@ -279,3 +279,18 @@ build_sar_other_types_carry_no_service_selection_test() ->
     %% an access APN that is not known yet is not sent either
     ?assertMatch(#'SAR'{'Service-Selection' = []},
                  aaa_diameter_swx:build_sar("session", "311435300070580", 1, undefined, [], #{})).
+
+%% SAA success passes the user data as received; no separate PGW address list.
+saa_success_passes_user_data_only_test() ->
+    Fsm = fake_fsm(self()),
+    Host = #'MIP-Home-Agent-Host'{'Destination-Realm' = "epc.mnc435.mcc311.3gppnetwork.org",
+                                  'Destination-Host' = "pgw.epc.mnc435.mcc311.3gppnetwork.org"},
+    N3UA = [#'Non-3GPP-User-Data'{'APN-Configuration' = [
+               #'APN-Configuration'{'Context-Identifier' = 1, 'PDN-Type' = 0,
+                                    'Service-Selection' = "ims",
+                                    'MIP6-Agent-Info' = [#'MIP6-Agent-Info'{'MIP-Home-Agent-Host' = [Host]}]}]}],
+    SAA = #'SAA'{'Session-Id' = "session", 'User-Name' = "311435300070580",
+                 'Auth-Session-State' = 1, 'Result-Code' = [2001],
+                 'Non-3GPP-User-Data' = N3UA},
+    aaa_diameter_swx_cb:handle_answer(#diameter_packet{msg = SAA, errors = []}, sar(1), svc, peer, Fsm),
+    ?assertEqual({rx_swx_saa, {ok, 1, #{non_3gpp_user_data => N3UA}}}, expect_fsm_call()).

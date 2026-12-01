@@ -222,14 +222,10 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
                                  AAAServerNameOpt),
     case conv:dia_rc_success(DiaRC) of
     ok ->
+        %% The PGW identities are in the APN-Configurations of the user data
+        %% (per APN, MIP-Home-Agent-Address and/or -Host).
         #'SAA'{'Non-3GPP-User-Data' = N3UA} = Msg,
-        PGWAddresses = parse_pgw_addr_from_N3UA(N3UA),
-        ResInfo0 = #{non_3gpp_user_data => N3UA},
-        ResInfo = case PGWAddresses of
-        undefined -> ResInfo0;
-        _ -> maps:put(pgw_address_list, PGWAddresses, ResInfo0)
-        end,
-        aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {ok, SAType, ResInfo});
+        aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {ok, SAType, #{non_3gpp_user_data => N3UA}});
     _ ->
         aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {error, SAType, DiaRC})
     end,
@@ -324,24 +320,3 @@ dia_sip2epdg_auth_tuple(#'SIP-Auth-Data-Item'{'SIP-Authenticate' = [Authenticate
         ck =list_to_binary(CKey)
     }.
 
-parse_pgw_addr_from_MIP6_Agent_Info([]) ->
-    undefined;
-parse_pgw_addr_from_MIP6_Agent_Info([AgentInfo]) ->
-    #'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = AgentAddrOpt} = AgentInfo,
-    case AgentAddrOpt of
-    [] -> undefined;
-    Res -> Res
-    end.
-parse_pgw_addr_from_APN_Configuration([]) ->
-    undefined;
-parse_pgw_addr_from_APN_Configuration([Head | Tail] = _ApnConfigs) ->
-    #'APN-Configuration'{'MIP6-Agent-Info' = AgentInfoOpt} = Head,
-    case parse_pgw_addr_from_MIP6_Agent_Info(AgentInfoOpt) of
-    undefined -> parse_pgw_addr_from_APN_Configuration(Tail);
-    Res -> Res
-    end.
-parse_pgw_addr_from_N3UA([]) ->
-    undefined;
-parse_pgw_addr_from_N3UA([N3UA]) ->
-    #'Non-3GPP-User-Data'{'APN-Configuration' = ApnConfigs} = N3UA,
-    parse_pgw_addr_from_APN_Configuration(ApnConfigs).
