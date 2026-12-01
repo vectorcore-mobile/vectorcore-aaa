@@ -736,6 +736,18 @@ state_new({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
                    [AccessIf, Data]),
         {keep_state, Data, [{reply,From,{error, 5002}}]}; %% UNKNOWN_SESSION_ID
 
+%% SWx PPR with no authenticated session (e.g. between MAR and SAR, or after a
+%% deregistration): nothing to re-authorize. The profile is downloaded again by
+%% the SAR at the next registration.
+state_new({call, From}, {rx_swx_ppr, _PGWAddresses}, Data) ->
+        lager:info("ue_fsm state_new event=rx_swx_ppr without authenticated session, nothing to re-authorize, ~p~n",
+                   [Data]),
+        {keep_state, Data, [{reply,From,ok}]};
+state_new(internal, {rx_swx_ppr, _PGWAddresses}, Data) ->
+        lager:info("ue_fsm state_new event=rx_swx_ppr (deferred) without authenticated session, nothing to re-authorize, ~p~n",
+                   [Data]),
+        keep_state_and_data;
+
 state_new({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [Data]),
         %% No need to inform anybody else, tear down FSM:
@@ -780,7 +792,9 @@ state_wait_swx_maa({call, From}, rx_swx_rtr, Data) ->
         {stop_and_reply, normal, [{reply,From,ok}], Data};
 
 state_wait_swx_maa({call, From}, Ev, Data) ->
-        handle_event_while_waiting_for_swx(state_wait_swx_maa, From, Ev, Data).
+        handle_event_while_waiting_for_swx(state_wait_swx_maa, From, Ev, Data);
+state_wait_swx_maa(internal, {rx_swx_ppr, _}, _Data) ->
+        {keep_state_and_data, [postpone]}.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_wait_swx_saa:
@@ -838,7 +852,9 @@ state_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
         {stop_and_reply, normal, [{reply,From,ok}], Data};
 
 state_wait_swx_saa({call, From}, Ev, Data) ->
-        handle_event_while_waiting_for_swx(state_wait_swx_saa, From, Ev, Data).
+        handle_event_while_waiting_for_swx(state_wait_swx_saa, From, Ev, Data);
+state_wait_swx_saa(internal, {rx_swx_ppr, _}, _Data) ->
+        {keep_state_and_data, [postpone]}.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_authenticated:
@@ -909,15 +925,14 @@ state_authenticated({call, _From}, {rx_access_auth_request, AccessIf, AccessType
         {next_state, state_new, Data, [postpone]};
 
 state_authenticated({call, From}, {rx_swx_ppr, _PGWAddresses}, Data) ->
-        %% 3GPP TS 29.273 8.1.2.3.3:
-        %% After a successful user profile download, the 3GPP AAA Server shall
-        %% initiate re-authentication procedure as described
-        %% in clause 7.2.2.4
-        tx_access_reauth_request(Data),
-        aaa_diameter_s6b:tx_reauth_request(Data#ue_fsm_data.nai),
-        %% Following a successful download of subscription and equipment trace data, the 3GPP AAA Server shall forward the
-        %% trace data by initiating reauthorization towards all PDN GWs that have an active authorization session.
+        handle_swx_ppr_authenticated(Data),
         {keep_state, Data, [{reply,From,ok}]};
+
+%% PPR received while an SWx answer was pending (already answered then).
+state_authenticated(internal, {rx_swx_ppr, _PGWAddresses}, Data) ->
+        lager:info("ue_fsm state_authenticated event=rx_swx_ppr (deferred), ~p~n", [Data]),
+        handle_swx_ppr_authenticated(Data),
+        keep_state_and_data;
 
 state_authenticated({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_reauth_answer access_if=~p result=~p, ~p~n",
@@ -989,14 +1004,29 @@ state_authenticated_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
     {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
 
 state_authenticated_wait_swx_saa({call, From}, Ev, Data) ->
-        handle_event_while_waiting_for_swx(state_authenticated_wait_swx_saa, From, Ev, Data).
+        handle_event_while_waiting_for_swx(state_authenticated_wait_swx_saa, From, Ev, Data);
+state_authenticated_wait_swx_saa(internal, {rx_swx_ppr, _}, _Data) ->
+        {keep_state_and_data, [postpone]}.
+
+handle_swx_ppr_authenticated(Data) ->
+        %% 3GPP TS 29.273 8.1.2.3.3:
+        %% After a successful user profile download, the 3GPP AAA Server shall
+        %% initiate re-authentication procedure as described
+        %% in clause 7.2.2.4
+        tx_access_reauth_request(Data),
+        aaa_diameter_s6b:tx_reauth_request(Data#ue_fsm_data.nai),
+        %% Following a successful download of subscription and equipment trace data, the 3GPP AAA Server shall forward the
+        %% trace data by initiating reauthorization towards all PDN GWs that have an active authorization session.
+        ok.
 
 %% Events received while an SWx request (MAR/SAR) is outstanding. The FSM
 %% handles one SWx transaction at a time, so requests that would change the
 %% user's state are postponed until the answer has been processed; they are
 %% then handled by whatever state the answer led to. Answers to requests the
 %% AAA sent earlier need no further action and are acknowledged directly, as
-%% state_authenticated does. Anything else is refused instead of crashing the
+%% state_authenticated does. An SWx PPR is answered at once (the PPA must not
+%% wait for an unrelated SWx answer) and re-queued as an internal event, which
+%% the wait state postpones. Anything else is refused instead of crashing the
 %% FSM with a function_clause.
 handle_event_while_waiting_for_swx(State, From, Ev, Data) ->
         case swx_wait_action(event_name(Ev)) of
@@ -1008,6 +1038,10 @@ handle_event_while_waiting_for_swx(State, From, Ev, Data) ->
                 lager:info("ue_fsm ~p event=~p acknowledged while waiting for SWx answer~n",
                            [State, event_name(Ev)]),
                 {keep_state, Data, [{reply,From,ok}]};
+        defer ->
+                lager:info("ue_fsm ~p event=~p answered, processing deferred until the SWx answer is processed~n",
+                           [State, event_name(Ev)]),
+                {keep_state, Data, [{reply,From,ok}, {next_event, internal, Ev}]};
         refuse ->
                 lager:notice("ue_fsm ~p: Unexpected call event ~p while waiting for SWx answer, ~p~n",
                              [State, Ev, Data]),
@@ -1024,6 +1058,7 @@ swx_wait_action(rx_access_session_termination) -> postpone;
 swx_wait_action(rx_access_reauth_answer) -> ack;
 swx_wait_action(rx_access_auth_request_cmd) -> ack;
 swx_wait_action(rx_s6b_raa) -> ack;
+swx_wait_action(rx_swx_ppr) -> defer;
 swx_wait_action(_) -> refuse.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -1274,6 +1309,31 @@ access_str_is_postponed_while_mar_outstanding_test() ->
                      state_wait_swx_maa({call, From}, {rx_access_session_termination, swm}, Data)),
         ?assertEqual({keep_state, Data, [{reply, From, {error, unexpected_event}}]},
                      state_wait_swx_maa({call, From}, {rx_unknown, x}, Data)).
+
+ppr_event() ->
+        {rx_swx_ppr, {undefined}}.
+
+ppr_while_swx_answer_pending_is_answered_and_deferred_test() ->
+        From = {self(), make_ref()},
+        Ev = ppr_event(),
+        lists:foreach(
+          fun({StateFun, Data}) ->
+                  ?assertEqual({keep_state, Data, [{reply, From, ok}, {next_event, internal, Ev}]},
+                               StateFun({call, From}, Ev, Data)),
+                  ?assertEqual({keep_state_and_data, [postpone]},
+                               StateFun(internal, Ev, Data))
+          end,
+          [{fun state_wait_swx_maa/3, #ue_fsm_data{imsi = "311435300070580", access_if = swm}},
+           {fun state_wait_swx_saa/3, #ue_fsm_data{imsi = "311435300070580", access_if = swm}},
+           {fun state_authenticated_wait_swx_saa/3, authenticated_data()}]).
+
+ppr_without_authenticated_session_is_acknowledged_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580"},
+        From = {self(), make_ref()},
+        ?assertEqual({keep_state, Data, [{reply, From, ok}]},
+                     state_new({call, From}, ppr_event(), Data)),
+        ?assertEqual(keep_state_and_data,
+                     state_new(internal, ppr_event(), Data)).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
