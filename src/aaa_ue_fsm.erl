@@ -210,10 +210,11 @@ ev_rx_swx_saa(Pid, Result) ->
                 {error, Err}
         end.
 
-ev_rx_swx_ppr(Pid, PGWAddresses) ->
+%% N3UAopt: the PPR's Non-3GPP-User-Data ([] or [#'Non-3GPP-User-Data'{}]).
+ev_rx_swx_ppr(Pid, N3UAopt) ->
         lager:info("ue_fsm ev_rx_swx_ppr~n", []),
         try
-                gen_statem:call(Pid, {rx_swx_ppr, PGWAddresses})
+                gen_statem:call(Pid, {rx_swx_ppr, N3UAopt})
         catch
         exit:Err ->
                 {error, Err}
@@ -792,14 +793,14 @@ state_new({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
 %% SWx PPR with no authenticated session (e.g. between MAR and SAR, or after a
 %% deregistration): nothing to re-authorize. The profile is downloaded again by
 %% the SAR at the next registration.
-state_new({call, From}, {rx_swx_ppr, _PGWAddresses}, Data) ->
+state_new({call, From}, {rx_swx_ppr, N3UAopt}, Data) ->
         lager:info("ue_fsm state_new event=rx_swx_ppr without authenticated session, nothing to re-authorize, ~p~n",
                    [Data]),
-        {keep_state, Data, [{reply,From,ok}]};
-state_new(internal, {rx_swx_ppr, _PGWAddresses}, Data) ->
+        {keep_state, store_ppr_user_data(N3UAopt, Data), [{reply,From,ok}]};
+state_new(internal, {rx_swx_ppr, N3UAopt}, Data) ->
         lager:info("ue_fsm state_new event=rx_swx_ppr (deferred) without authenticated session, nothing to re-authorize, ~p~n",
                    [Data]),
-        keep_state_and_data;
+        {keep_state, store_ppr_user_data(N3UAopt, Data)};
 
 state_new({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [Data]),
@@ -978,15 +979,17 @@ state_authenticated({call, _From}, {rx_access_auth_request, AccessIf, AccessType
                    [AccessIf, AccessType, Apn, Data]),
         {next_state, state_new, Data, [postpone]};
 
-state_authenticated({call, From}, {rx_swx_ppr, _PGWAddresses}, Data) ->
-        handle_swx_ppr_authenticated(Data),
-        {keep_state, Data, [{reply,From,ok}]};
+state_authenticated({call, From}, {rx_swx_ppr, N3UAopt}, Data) ->
+        Data1 = store_ppr_user_data(N3UAopt, Data),
+        handle_swx_ppr_authenticated(Data1),
+        {keep_state, Data1, [{reply,From,ok}]};
 
 %% PPR received while an SWx answer was pending (already answered then).
-state_authenticated(internal, {rx_swx_ppr, _PGWAddresses}, Data) ->
+state_authenticated(internal, {rx_swx_ppr, N3UAopt}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_swx_ppr (deferred), ~p~n", [Data]),
-        handle_swx_ppr_authenticated(Data),
-        keep_state_and_data;
+        Data1 = store_ppr_user_data(N3UAopt, Data),
+        handle_swx_ppr_authenticated(Data1),
+        {keep_state, Data1};
 
 state_authenticated({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_reauth_answer access_if=~p result=~p, ~p~n",
@@ -1112,6 +1115,21 @@ dia_rc_from_swx_error(#epdg_dia_rc{vendor_id = undefined, result_code = RC}) ->
         #epdg_dia_rc{result_code = RC};
 dia_rc_from_swx_error(#epdg_dia_rc{}) ->
         #epdg_dia_rc{result_code = 5003}. %% DIAMETER_AUTHORIZATION_REJECTED
+
+%% TS 29.273 8.1.2.3.3: a PPR whose Non-3GPP-User-Data contains APN
+%% configuration overwrites the stored user profile entirely (the profile used
+%% for the S6b answers, as downloaded by the SAR). A PPR without it (no
+%% Non-3GPP-User-Data, or one without APN-Configuration) leaves the stored
+%% profile unchanged.
+store_ppr_user_data([#'Non-3GPP-User-Data'{'APN-Configuration' = [_ | _] = ApnConfigs}] = N3UA, Data) ->
+        lager:info("ue_fsm imsi=~p: SWx PPR user profile stored, apns=~p~n",
+                   [Data#ue_fsm_data.imsi,
+                    [Apn || #'APN-Configuration'{'Service-Selection' = Apn} <- ApnConfigs]]),
+        Data#ue_fsm_data{s6b_authz = maps:put(non_3gpp_user_data, N3UA, Data#ue_fsm_data.s6b_authz)};
+store_ppr_user_data(N3UAopt, Data) ->
+        lager:info("ue_fsm imsi=~p: SWx PPR without APN configuration, stored user profile kept, "
+                   "non_3gpp_user_data=~p~n", [Data#ue_fsm_data.imsi, N3UAopt]),
+        Data.
 
 handle_swx_ppr_authenticated(Data) ->
         %% 3GPP TS 29.273 8.1.2.3.3:
@@ -1417,7 +1435,7 @@ access_str_is_postponed_while_mar_outstanding_test() ->
                      state_wait_swx_maa({call, From}, {rx_unknown, x}, Data)).
 
 ppr_event() ->
-        {rx_swx_ppr, {undefined}}.
+        {rx_swx_ppr, []}.
 
 ppr_while_swx_answer_pending_is_answered_and_deferred_test() ->
         From = {self(), make_ref()},
@@ -1438,7 +1456,7 @@ ppr_without_authenticated_session_is_acknowledged_test() ->
         From = {self(), make_ref()},
         ?assertEqual({keep_state, Data, [{reply, From, ok}]},
                      state_new({call, From}, ppr_event(), Data)),
-        ?assertEqual(keep_state_and_data,
+        ?assertEqual({keep_state, Data},
                      state_new(internal, ppr_event(), Data)).
 
 pgw_update_pending_data() ->
@@ -1749,6 +1767,35 @@ failed_deregistration_s6b_sta_carries_base_result_code_test() ->
         {sta, DiaRC} -> ?assertEqual(#epdg_dia_rc{result_code = 5003}, DiaRC)
         after 1000 -> ?assert(false)
         end.
+
+ppr_user_data() ->
+        [#'Non-3GPP-User-Data'{'APN-Configuration' = [
+             #'APN-Configuration'{'Context-Identifier' = 1,
+                                  'PDN-Type' = 0,
+                                  'Service-Selection' = "ims",
+                                  'MIP6-Agent-Info' = pgw_agent_info()}]}].
+
+ppr_with_apn_configuration_replaces_stored_profile_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580",
+                            s6b_authz = #{non_3gpp_user_data => non_3gpp_user_data(),
+                                          an_trusted => [0]}},
+        From = {self(), make_ref()},
+        {keep_state, Data1, [{reply, From, ok}]} =
+                state_new({call, From}, {rx_swx_ppr, ppr_user_data()}, Data),
+        ?assertEqual(ppr_user_data(), maps:get(non_3gpp_user_data, Data1#ue_fsm_data.s6b_authz)),
+        %% other authorization data is not part of the HSS profile
+        ?assertEqual([0], maps:get(an_trusted, Data1#ue_fsm_data.s6b_authz)),
+        {keep_state, Data2} = state_new(internal, {rx_swx_ppr, ppr_user_data()}, Data),
+        ?assertEqual(ppr_user_data(), maps:get(non_3gpp_user_data, Data2#ue_fsm_data.s6b_authz)).
+
+ppr_without_apn_configuration_keeps_stored_profile_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580",
+                            s6b_authz = #{non_3gpp_user_data => non_3gpp_user_data()}},
+        lists:foreach(
+          fun(N3UAopt) ->
+                  ?assertEqual(Data, store_ppr_user_data(N3UAopt, Data))
+          end,
+          [[], [#'Non-3GPP-User-Data'{}], [#'Non-3GPP-User-Data'{'Session-Timeout' = [3600]}]]).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},

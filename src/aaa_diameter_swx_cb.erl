@@ -115,8 +115,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
            'Non-3GPP-User-Data' = N3UAopt} = Req,
     case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
         Pid when is_pid(Pid) ->
-            PGWAddresses = parse_pgw_addr_from_N3UA(N3UAopt),
-            aaa_ue_fsm:ev_rx_swx_ppr(Pid, {PGWAddresses}),
+            aaa_ue_fsm:ev_rx_swx_ppr(Pid, N3UAopt),
             Res = 2001, %% Success
             ERes = [];
         undefined ->
