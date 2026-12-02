@@ -222,7 +222,7 @@ stop_fsm(Imsi) ->
 
 run_pending(Imsi, Kind, Fun) ->
 	ok = aaa_diameter_swm:register_pending(Imsi, Kind, self()),
-	case Fun() of
+	try Fun() of
 	ok ->
 		wait_pending(Kind);
 	{ok, DiaRC} ->
@@ -231,6 +231,9 @@ run_pending(Imsi, Kind, Fun) ->
 		{error, DiaRC};
 	Other ->
 		Other
+	after
+		%% A left-over entry would take the answer meant for a later request.
+		ok = aaa_diameter_swm:cancel_pending(Imsi, Kind, self())
 	end.
 
 wait_pending(dea_auth_resp) ->
@@ -744,5 +747,85 @@ normalize_imsi_removes_3gpp_nai_leading_zero_for_lookup_log_test() ->
 		     normalize_imsi(imsi_from_nai(<<"0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org">>))),
 	?assertEqual("311435300070580",
 		     normalize_imsi(imsi_from_nai("0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org"))).
+
+%% Pending requests: an entry is removed once its request is answered, however
+%% it is answered, so that a later answer reaches the request waiting for it.
+pending_test_() ->
+	{foreach, fun start_pending_server/0, fun stop_pending_server/1,
+	 [fun pending_direct_answer_leaves_no_entry/0,
+	  fun pending_exception_leaves_no_entry/0,
+	  {timeout, 10, fun pending_delayed_answer_after_direct_answer/0},
+	  fun pending_two_requests_get_their_own_answer/0,
+	  fun pending_cancel_keeps_other_request/0]}.
+
+start_pending_server() ->
+	{ok, Pid} = aaa_diameter_swm:start_link(),
+	unlink(Pid),
+	Pid.
+
+stop_pending_server(Pid) ->
+	Ref = monitor(process, Pid),
+	exit(Pid, kill),
+	receive {'DOWN', Ref, process, Pid, _} -> ok end.
+
+pending_direct_answer_leaves_no_entry() ->
+	[begin
+		?assertEqual(Expected, run_pending("1", Kind, fun() -> Reply end)),
+		?assertEqual([], ets:tab2list(auth_req))
+	 end || Kind <- [dea_auth_resp, dea_auth_compl_resp, sta],
+		{Reply, Expected} <- [{{ok, 2001}, 2001},
+				      {{error, 5002}, {error, 5002}},
+				      {other, other}]].
+
+pending_exception_leaves_no_entry() ->
+	?assertError(failed, run_pending("1", sta, fun() -> error(failed) end)),
+	?assertEqual([], ets:tab2list(auth_req)).
+
+pending_delayed_answer_after_direct_answer() ->
+	[begin
+		%% Every Diameter request is handled in its own process.
+		{_, Ref} = spawn_monitor(fun() ->
+			{error, 5002} = run_pending("1", Kind, fun() -> {error, 5002} end)
+		end),
+		receive {'DOWN', Ref, process, _, Reason} -> ?assertEqual(normal, Reason) end,
+		?assertEqual(2001, run_pending("1", Kind,
+					       fun() -> send_pending_answer(Kind, "1", 2001) end)),
+		?assertEqual([], ets:tab2list(auth_req))
+	 end || Kind <- [dea_auth_resp, dea_auth_compl_resp, sta]].
+
+send_pending_answer(dea_auth_resp, Imsi, Result) ->
+	aaa_diameter_swm:tx_dea_auth_response(Imsi, Result);
+send_pending_answer(dea_auth_compl_resp, Imsi, Result) ->
+	aaa_diameter_swm:tx_dea_auth_compl_response(Imsi, Result);
+send_pending_answer(sta, Imsi, Result) ->
+	aaa_diameter_swm:tx_session_termination_answer(Imsi, Result).
+
+pending_two_requests_get_their_own_answer() ->
+	A = start_pending_request("1"),
+	B = start_pending_request("1"),
+	aaa_diameter_swm:tx_session_termination_answer("1", 2001),
+	?assertEqual(2001, pending_result(A)),
+	aaa_diameter_swm:tx_session_termination_answer("1", 5012),
+	?assertEqual(5012, pending_result(B)),
+	?assertEqual([], ets:tab2list(auth_req)).
+
+%% A request answered directly does not remove the entry of one still waiting.
+pending_cancel_keeps_other_request() ->
+	A = start_pending_request("1"),
+	{error, 5002} = run_pending("1", sta, fun() -> {error, 5002} end),
+	aaa_diameter_swm:tx_session_termination_answer("1", 2001),
+	?assertEqual(2001, pending_result(A)).
+
+%% Returns once the request is registered and waits for its answer.
+start_pending_request(Imsi) ->
+	Test = self(),
+	Pid = spawn_link(fun() ->
+		Result = run_pending(Imsi, sta, fun() -> Test ! {waiting, self()}, ok end),
+		Test ! {result, self(), Result}
+	end),
+	receive {waiting, Pid} -> Pid after 1000 -> error(not_registered) end.
+
+pending_result(Pid) ->
+	receive {result, Pid, Result} -> Result after 1000 -> no_answer end.
 
 -endif.

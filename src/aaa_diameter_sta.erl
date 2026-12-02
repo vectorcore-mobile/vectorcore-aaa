@@ -48,7 +48,7 @@
 -export([start_link/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -export([code_change/3, terminate/2]).
--export([register_pending/3, cancel_pending/2]).
+-export([register_pending/3, cancel_pending/3]).
 
 -export([rx_der_auth_request/4,
 	 rx_der_auth_compl_request/2,
@@ -115,8 +115,8 @@ init([]) ->
 register_pending(Imsi, Kind, Pid) ->
 	gen_server:call(?SERVER, {register_pending, Imsi, Kind, Pid}).
 
-cancel_pending(Imsi, Kind) ->
-	gen_server:call(?SERVER, {cancel_pending, Imsi, Kind}).
+cancel_pending(Imsi, Kind, Pid) ->
+	gen_server:call(?SERVER, {cancel_pending, Imsi, Kind, Pid}).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % Tx over emulated STa wire:
@@ -274,8 +274,8 @@ handle_call({register_pending, Imsi, Kind, Pid}, _From, State) ->
 	ets:insert(State#sta_state.table_id, {{Kind, Imsi}, Pid}),
 	{reply, ok, State};
 
-handle_call({cancel_pending, Imsi, Kind}, _From, State) ->
-	ets:delete(State#sta_state.table_id, {Kind, Imsi}),
+handle_call({cancel_pending, Imsi, Kind, Pid}, _From, State) ->
+	ets:delete_object(State#sta_state.table_id, {{Kind, Imsi}, Pid}),
 	{reply, ok, State};
 
 handle_call(Request, From, S) ->
@@ -296,8 +296,8 @@ terminate(Reason, _S) ->
 notify_pending(State, Kind, Imsi, Msg, Fallback) ->
 	Key = {Kind, Imsi},
 	case ets:lookup(State#sta_state.table_id, Key) of
-	[{Key, Pid} | _] ->
-		ets:delete(State#sta_state.table_id, Key),
+	[{Key, Pid} = Entry | _] -> %% the oldest one
+		ets:delete_object(State#sta_state.table_id, Entry),
 		Pid ! Msg,
 		ok;
 	[] ->
