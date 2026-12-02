@@ -157,7 +157,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 	Imsi = imsi_from_nai(NAI),
 	Result = case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 		Pid when is_pid(Pid) ->
-			run_pending(Imsi, sta, fun() -> aaa_ue_fsm:ev_rx_access_session_termination(Pid, sta) end);
+			run_pending(Imsi, sta, fun() -> aaa_ue_fsm:ev_rx_access_session_termination(Pid, sta, SessionId) end);
 		undefined ->
 			{error, ?DIAMETER_UNKNOWN_SESSION_ID}
 	end,

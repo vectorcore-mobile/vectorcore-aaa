@@ -54,7 +54,7 @@
 	 rx_der_auth_compl_request/2,
 	 rx_reauth_answer/2,
 	 rx_auth_request/1,
-	 rx_session_termination_request/1,
+	 rx_session_termination_request/2,
 	 rx_abort_session_answer/1]).
 -export([tx_dea_auth_response/2,
 	 tx_dea_auth_compl_response/2,
@@ -153,8 +153,8 @@ rx_reauth_answer(Imsi, Result) ->
 rx_auth_request(Imsi) ->
 	gen_server:cast(?SERVER, {aar, Imsi}).
 
-rx_session_termination_request(Imsi) ->
-	gen_server:cast(?SERVER, {str, Imsi}).
+rx_session_termination_request(Imsi, SessionId) ->
+	gen_server:cast(?SERVER, {str, Imsi, SessionId}).
 
 rx_abort_session_answer(Imsi) ->
 	gen_server:cast(?SERVER, {asa, Imsi}).
@@ -200,10 +200,10 @@ handle_cast({aar, Imsi}, State) ->
 	end,
 	{noreply, State};
 
-handle_cast({str, Imsi}, State) ->
+handle_cast({str, Imsi, SessionId}, State) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		case aaa_ue_fsm:ev_rx_access_session_termination(Pid, sta) of
+		case aaa_ue_fsm:ev_rx_access_session_termination(Pid, sta, SessionId) of
 		ok -> ok; % Answering delayed due to SAR+SAA towards HSS.
 		{ok, DiaRC} when is_integer(DiaRC) ->
 			ok = ok;

@@ -48,10 +48,10 @@
 -export([usable_mip6_agent_info/1]).
 -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
          ev_rx_access_reauth_answer/2, ev_rx_access_auth_request_cmd/2,
-         ev_rx_access_session_termination/2, ev_rx_access_abort_session_answer/2,
+         ev_rx_access_session_termination/3, ev_rx_access_abort_session_answer/2,
          ev_rx_swm_der_auth_req/2, ev_rx_swm_der_auth_compl/2,
          ev_rx_swm_reauth_answer/2, ev_rx_swm_auth_request/1,
-         ev_rx_swm_str/1, ev_rx_swm_asa/1,
+         ev_rx_swm_str/2, ev_rx_swm_asa/1,
          ev_rx_swx_maa/2, ev_rx_swx_saa/2, ev_rx_swx_ppr/2, ev_rx_swx_rtr/1,
          ev_rx_s6b_aar/2, ev_rx_s6b_str/2, ev_rx_s6b_raa/2, ev_rx_s6b_asa/2]).
 -export([state_new/3,
@@ -79,8 +79,12 @@
         access_gateway_host        :: string() | undefined,
         access_session_id          :: string() | undefined,
 	        access_auth_final = false  :: boolean(),
-	        access_sess_active = false :: boolean(),
-	        epdg_sess_active = false   :: boolean(),
+	        access_sess_active = false :: boolean(), %% STa only, see swm_sessions for SWm
+	        %% Active SWm sessions (one per IKE SA / PDN connection, TS 29.273
+	        %% 7.1.2.1.1), keyed by the SWm Session-Id: #{apn => APN, epdg => Origin-Host}.
+	        swm_sessions = #{}         :: map(),
+	        %% Access STR waiting for its SAR USER_DEREGISTRATION answer.
+	        str_pending                :: {swm | sta, SessionId :: term()} | undefined,
 	        access_auth_identity        :: binary() | undefined,
 	        access_auth_tuple          :: #epdg_auth_tuple{} | undefined,
 	        access_auth_keying_material = #{} :: map(),
@@ -166,14 +170,14 @@ ev_rx_access_auth_complete(Pid, {AccessIf, Apn, Result}) ->
                 {error, Err}
         end.
 
-ev_rx_swm_str(Pid) ->
+ev_rx_swm_str(Pid, SessionId) ->
         lager:info("ue_fsm ev_rx_swm_str~n", []),
-        ev_rx_access_session_termination(Pid, swm).
+        ev_rx_access_session_termination(Pid, swm, SessionId).
 
-ev_rx_access_session_termination(Pid, AccessIf) ->
-        lager:info("ue_fsm ev_rx_access_session_termination access_if=~p~n", [AccessIf]),
+ev_rx_access_session_termination(Pid, AccessIf, SessionId) ->
+        lager:info("ue_fsm ev_rx_access_session_termination access_if=~p session_id=~p~n", [AccessIf, SessionId]),
         try
-                gen_statem:call(Pid, {rx_access_session_termination, AccessIf})
+                gen_statem:call(Pid, {rx_access_session_termination, AccessIf, SessionId})
         catch
         exit:Err ->
                 {error, Err}
@@ -289,10 +293,40 @@ access_auth_response_result(_Data, Result) ->
         Result.
 
 finalize_access_auth(#ue_fsm_data{access_auth_final = true} = Data, {ok, _AuthTuples}) ->
-	        Data#ue_fsm_data{access_sess_active = true,
-	                          access_auth_final = false};
+	        (sta_access_authenticated(Data))#ue_fsm_data{access_auth_final = false};
 finalize_access_auth(Data, _Result) ->
 	        Data.
+
+%% A SWm session only becomes active with its SAA, see add_access_session/1.
+sta_access_authenticated(#ue_fsm_data{access_if = swm} = Data) ->
+        Data;
+sta_access_authenticated(Data) ->
+        Data#ue_fsm_data{access_sess_active = true}.
+
+%% The access is authenticated and authorized.
+add_access_session(#ue_fsm_data{access_if = swm, access_session_id = undefined} = Data) ->
+        Data;
+add_access_session(#ue_fsm_data{access_if = swm, access_session_id = SessionId,
+                                swm_sessions = Sessions} = Data) ->
+        Session = #{apn => Data#ue_fsm_data.apn, epdg => Data#ue_fsm_data.access_gateway_host},
+        Data#ue_fsm_data{swm_sessions = maps:put(conv:session_id(SessionId), Session, Sessions)};
+add_access_session(Data) ->
+        Data#ue_fsm_data{access_sess_active = true}.
+
+access_sess_active(#ue_fsm_data{access_sess_active = StaActive, swm_sessions = SwmSessions}) ->
+        StaActive orelse map_size(SwmSessions) > 0.
+
+%% Remove the session named by an access STR. An SWm STR must name an active
+%% session of the user (TS 29.273 7.1.2.3.2).
+take_access_session(swm, SessionId, #ue_fsm_data{swm_sessions = Sessions} = Data) ->
+        case maps:take(conv:session_id(SessionId), Sessions) of
+        {_Session, Rest} -> {ok, Data#ue_fsm_data{swm_sessions = Rest}};
+        error -> error
+        end;
+take_access_session(sta, _SessionId, #ue_fsm_data{access_sess_active = true} = Data) ->
+        {ok, Data#ue_fsm_data{access_sess_active = false}};
+take_access_session(_AccessIf, _SessionId, _Data) ->
+        error.
 
 remember_access_auth_tuple(Data, {ok, [#epdg_auth_tuple{} = Tuple | _]}) ->
 	        Data#ue_fsm_data{access_auth_tuple = Tuple};
@@ -323,13 +357,14 @@ tx_access_reauth_request(Data) ->
                     [Data#ue_fsm_data.access_if]),
         {error, unsupported_access_if}.
 
-tx_access_session_termination_answer(#ue_fsm_data{access_if = swm, imsi = Imsi}, DiaRC) ->
-        aaa_diameter_swm:tx_session_termination_answer(Imsi, DiaRC);
-tx_access_session_termination_answer(#ue_fsm_data{access_if = sta, imsi = Imsi}, DiaRC) ->
+%% Answer the side that sent the STR: access_if is the side of the latest login.
+tx_access_session_termination_answer(#ue_fsm_data{str_pending = {swm, SessionId}, imsi = Imsi}, DiaRC) ->
+        aaa_diameter_swm:tx_session_termination_answer(Imsi, SessionId, DiaRC);
+tx_access_session_termination_answer(#ue_fsm_data{str_pending = {sta, _SessionId}, imsi = Imsi}, DiaRC) ->
         aaa_diameter_sta:tx_session_termination_answer(Imsi, DiaRC);
 tx_access_session_termination_answer(Data, DiaRC) ->
-        lager:error("No access termination answer sender for access_if=~p dia_rc=~p~n",
-                    [Data#ue_fsm_data.access_if, DiaRC]),
+        lager:error("No access termination answer sender for str_pending=~p dia_rc=~p~n",
+                    [Data#ue_fsm_data.str_pending, DiaRC]),
         {error, unsupported_access_if}.
 
 tx_access_abort_session_request(#ue_fsm_data{access_if = swm, imsi = Imsi}) ->
@@ -369,6 +404,27 @@ usable_mip6_agent_info(_) ->
 
 pgw_sess_active(#ue_fsm_data{s6b_sessions = Sessions}) ->
         map_size(Sessions) > 0.
+
+%% An access STR ended a session: Data is with it, Data1 without it.
+release_access_session(From, AccessIf, SessionId, Data, Data1) ->
+        case access_sess_active(Data1) orelse pgw_sess_active(Data1) of
+        true -> %% Other sessions are still active, no need to send SAR Type=USER_DEREGISTRATION
+                lager:info("ue_fsm state_authenticated event=rx_access_session_termination session_id=~p: "
+                           "other SWm sessions=~p sta_active=~p S6b sessions=~p, skip updating the HSS~n",
+                           [SessionId, map_size(Data1#ue_fsm_data.swm_sessions),
+                            Data1#ue_fsm_data.access_sess_active, map_size(Data1#ue_fsm_data.s6b_sessions)]),
+                {keep_state, Data1, [{reply,From,{ok, 2001}}]};
+        false -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
+                case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
+                                                                ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
+                                                                Data#ue_fsm_data.apn, []) of
+                ok ->   Data2 = Data1#ue_fsm_data{str_pending = {AccessIf, SessionId}},
+                        {next_state, state_authenticated_wait_swx_saa, Data2, [{reply,From,ok}]};
+                {error, _Err} -> %% SAR not sent: the session is kept
+                        DiaRC = 5002, %% UNKNOWN_SESSION_ID
+                        {keep_state, Data, [{reply,From,{error, DiaRC}}]}
+                end
+        end.
 
 %% Each PDN connection over non-3GPP access is its own S6b session
 %% (TS 29.273 9.1.2.3.1) and PGW identities are stored per APN in the HSS
@@ -645,7 +701,7 @@ handle_eap_aka_challenge_response({_Pid, _Tag} = From, AccessIf, AccessType, Gat
 		log_eap_keying_material_available(Data, Validation),
 		KeyingMaterial = #{eap_msk => maps:get(msk, Validation),
 		                   eap_emsk => maps:get(emsk, Validation)},
-		Data1 = Data#ue_fsm_data{nai = NAI,
+		Data0 = Data#ue_fsm_data{nai = NAI,
 		                          apn = Apn,
 		                          access_if = AccessIf,
 		                          access_type = AccessType,
@@ -653,8 +709,8 @@ handle_eap_aka_challenge_response({_Pid, _Tag} = From, AccessIf, AccessType, Gat
 		                          access_session_id = SessionId,
 		                          access_auth_tuple = undefined,
 		                          access_auth_identity = undefined,
-		                          access_auth_keying_material = KeyingMaterial,
-		                          access_sess_active = true},
+		                          access_auth_keying_material = KeyingMaterial},
+		Data1 = sta_access_authenticated(Data0),
 		case AccessIf of
 		swm ->
 			case aaa_diameter_swx:server_assignment_request(Data1#ue_fsm_data.imsi, 1,
@@ -759,7 +815,8 @@ state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _VNI
         {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
 state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt, _Pgw},
-          #ue_fsm_data{access_sess_active = false} = Data) ->
+          #ue_fsm_data{access_sess_active = false, swm_sessions = SwmSessions} = Data)
+                when map_size(SwmSessions) =:= 0 ->
         lager:info("ue_fsm state_new event=rx_s6b_aar postponed until access auth completes SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
                    [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
         {keep_state, Data, [postpone]};
@@ -785,10 +842,25 @@ state_new({call, From}, {rx_s6b_str, SessionId}, Data) ->
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]}
         end;
 
+%% SWm sessions can still exist here while a new login is in progress. No SAR
+%% USER_DEREGISTRATION, also not for the last session: the HSS would remove this
+%% AAA from the user and reject the SAR REGISTRATION of the login.
+state_new({call, From}, {rx_access_session_termination, swm, SessionId}, Data) ->
+        case take_access_session(swm, SessionId, Data) of
+        {ok, Data1} ->
+                lager:info("ue_fsm state_new event=rx_access_session_termination access_if=swm session_id=~p: "
+                           "SWm session released~n", [SessionId]),
+                {keep_state, Data1, [{reply,From,{ok, 2001}}]};
+        error ->
+                lager:info("ue_fsm state_new event=rx_access_session_termination access_if=swm session_id=~p "
+                           "without active SWm session, ~p~n", [SessionId, Data]),
+                {keep_state, Data, [{reply,From,{error, 5002}}]} %% UNKNOWN_SESSION_ID
+        end;
+
 %% Reached when an access STR was postponed while waiting for an SWx answer
 %% and the user ended up unregistered (failed authentication or completed
 %% deregistration): there is no access session left to terminate.
-state_new({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
+state_new({call, From}, {rx_access_session_termination, AccessIf, _SessionId}, Data) ->
         lager:info("ue_fsm state_new event=rx_access_session_termination access_if=~p without active access session, ~p~n",
                    [AccessIf, Data]),
         {keep_state, Data, [{reply,From,{error, 5002}}]}; %% UNKNOWN_SESSION_ID
@@ -877,7 +949,8 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                         case swm_success_with_authz(Data, ResInfo) of
                         {ok, AuthzResult} ->
                                 tx_access_auth_response(Data, {ok, AuthzResult}),
-                                Data1 = Data#ue_fsm_data{s6b_authz = ResInfo,
+                                Data0 = add_access_session(Data),
+                                Data1 = Data0#ue_fsm_data{s6b_authz = ResInfo,
                                                           access_auth_keying_material = #{}},
                                 {next_state, state_authenticated, Data1, [{reply,From,ok}]};
                         {error, DiaRC} ->
@@ -887,7 +960,8 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                         end;
                 _ ->
                         tx_access_auth_complete_response(Data, {ok, ResInfo}),
-                        Data1 = Data#ue_fsm_data{s6b_authz = ResInfo},
+                        Data0 = add_access_session(Data),
+                        Data1 = Data0#ue_fsm_data{s6b_authz = ResInfo},
                         {next_state, state_authenticated, Data1, [{reply,From,ok}]}
                 end
         end;
@@ -912,11 +986,9 @@ state_wait_swx_saa(internal, {rx_swx_ppr, _}, _Data) ->
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 state_authenticated(enter, _OldState, Data) ->
-        % Keep epdg_sess_active as a SWm compatibility alias during migration.
-        EpdgSessActive = Data#ue_fsm_data.access_if =:= swm,
-        Data1 = Data#ue_fsm_data{access_sess_active = true,
-                                  epdg_sess_active = EpdgSessActive},
-        {keep_state, Data1};
+        %% Also entered after a SAR PGW_UPDATE, possibly without any access
+        %% session: access sessions are added where the login completes.
+        {keep_state, Data};
 
 state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Pgw}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_s6b_aar SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
@@ -924,26 +996,15 @@ state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, SessionId, NAI, Ap
         handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Pgw, Data);
 
 
-state_authenticated({call, From}, {rx_access_session_termination, AccessIf}, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_access_session_termination access_if=~p, ~p~n",
-                   [AccessIf, Data]),
-        case {Data#ue_fsm_data.access_sess_active, pgw_sess_active(Data)} of
-        {false, _} -> %% The access session is not active...
+state_authenticated({call, From}, {rx_access_session_termination, AccessIf, SessionId}, Data) ->
+        lager:info("ue_fsm state_authenticated event=rx_access_session_termination access_if=~p session_id=~p, ~p~n",
+                   [AccessIf, SessionId, Data]),
+        case take_access_session(AccessIf, SessionId, Data) of
+        error -> %% The access session is not active...
                 DiaRC = 5002, %% UNKNOWN_SESSION_ID
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]};
-        {true, true} -> %% The other session is still active, no need to send SAR Type=USER_DEREGISTRATION
-                lager:info("ue_fsm state_authenticated event=rx_access_session_termination: PGW session still active, skip updating the HSS~n", []),
-                Data1 = Data#ue_fsm_data{access_sess_active = false, epdg_sess_active = false},
-                {keep_state, Data1, [{reply,From,{ok, 2001}}]};
-        {true, false} -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
-                case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
-                                                                ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
-                                                                Data#ue_fsm_data.apn, []) of
-                ok ->   {next_state, state_authenticated_wait_swx_saa, Data, [{reply,From,ok}]};
-                {error, _Err} ->
-                        DiaRC = 5002, %% UNKNOWN_SESSION_ID
-                        {keep_state, Data, [{reply,From,{error, DiaRC}}]}
-                end
+        {ok, Data1} ->
+                release_access_session(From, AccessIf, SessionId, Data, Data1)
         end;
 
 %% TS 29.273 9.1.2.3.3: release only the S6b session named by the STR.
@@ -955,12 +1016,12 @@ state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) -
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]};
         {Session, Rest} ->
                 Data1 = Data#ue_fsm_data{s6b_sessions = Rest},
-                case map_size(Rest) > 0 orelse Data#ue_fsm_data.access_sess_active of
+                case map_size(Rest) > 0 orelse access_sess_active(Data) of
                 true -> %% Other sessions are still active, no need to send SAR Type=USER_DEREGISTRATION
                         lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p apn=~p: "
                                    "other S6b sessions=~p access_sess_active=~p, skip updating the HSS~n",
                                    [SessionId, maps:get(apn, Session), map_size(Rest),
-                                    Data#ue_fsm_data.access_sess_active]),
+                                    access_sess_active(Data)]),
                         DiaRC = #epdg_dia_rc{result_code = 2001}, %% SUCCESS
                         {keep_state, Data1, [{reply,From,{ok, DiaRC}}]};
                 false -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
@@ -1013,7 +1074,7 @@ state_authenticated({call, From}, {rx_s6b_raa, Result}, Data) ->
 
 state_authenticated({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_swx_rtr ~p~n", [Data]),
-        case {pgw_sess_active(Data), Data#ue_fsm_data.access_sess_active} of
+        case {pgw_sess_active(Data), access_sess_active(Data)} of
         {true, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]};
         {false, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]} %% TODO: proper state for s6b
         end;
@@ -1043,9 +1104,9 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                 {next_state, state_authenticated, handle_pgw_update_saa(Result, Data), [{reply,From,ok}]};
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION' ->
                 case Data#ue_fsm_data.s6b_resp_pid of
-                undefined -> %% SWm initiated
+                undefined -> %% SWm or STa initiated
                         tx_access_session_termination_answer(Data, DiaRC),
-                        Data1 = Data#ue_fsm_data{access_sess_active = false, epdg_sess_active = false},
+                        Data1 = Data#ue_fsm_data{str_pending = undefined},
                         {next_state, state_new, Data1, [{reply,From,ok}]};
                 _ -> %% S6b initiated
                         aaa_diameter_s6b:tx_st_answer(Data#ue_fsm_data.s6b_resp_pid, DiaRC),
@@ -1144,7 +1205,7 @@ handle_swx_ppr_authenticated(OldData, NewData) ->
         NewN3UA = stored_user_data(NewData),
         ChangedApns = [Apn || Apn <- active_apns(NewData),
                               apn_config_for(Apn, OldN3UA) =/= apn_config_for(Apn, NewN3UA)],
-        case {NewData#ue_fsm_data.access_sess_active, ChangedApns} of
+        case {access_sess_active(NewData), ChangedApns} of
         {true, [_ | _]} ->
                 lager:info("ue_fsm imsi=~p: SWx PPR changed the APN configuration of active APNs ~p, "
                            "re-authorizing the access session~n", [NewData#ue_fsm_data.imsi, ChangedApns]),
@@ -1168,12 +1229,13 @@ handle_swx_ppr_authenticated(OldData, NewData) ->
 stored_user_data(#ue_fsm_data{s6b_authz = Authz}) ->
         maps:get(non_3gpp_user_data, Authz, []).
 
-%% APNs in use: the access APN while the access session is up, and the APN of
-%% every S6b session (PDN connection).
+%% APNs in use: the STa access APN while that session is up, and the APN of
+%% every SWm session and every S6b session (PDN connection).
 active_apns(#ue_fsm_data{apn = AccessApn, access_sess_active = AccessActive,
-                         s6b_sessions = Sessions}) ->
+                         swm_sessions = SwmSessions, s6b_sessions = Sessions}) ->
         Access = [AccessApn || AccessActive, AccessApn =/= undefined],
-        lists:usort(Access ++ [maps:get(apn, Session) || Session <- maps:values(Sessions)]).
+        lists:usort(Access ++ [maps:get(apn, Session)
+                               || Session <- maps:values(SwmSessions) ++ maps:values(Sessions)]).
 
 %% The APN-Configuration that applies to Apn: its own, else the wildcard one.
 apn_config_for(Apn, N3UA) ->
@@ -1452,8 +1514,11 @@ access_auth_request_event() ->
 authenticated_data() ->
         #ue_fsm_data{imsi = "311435300070580",
                      access_if = swm,
-                     access_sess_active = true,
+                     swm_sessions = #{<<"epdg;1">> => swm_session("ims")},
                      s6b_sessions = #{"s6b;1" => #{apn => "ims", agent_info => []}}}.
+
+swm_session(Apn) ->
+        #{apn => Apn, epdg => "epdg.localdomain"}.
 
 state_changing_events_are_postponed_while_sar_outstanding_test() ->
         Data = authenticated_data(),
@@ -1463,7 +1528,7 @@ state_changing_events_are_postponed_while_sar_outstanding_test() ->
                   ?assertEqual({keep_state, Data, [postpone]},
                                state_authenticated_wait_swx_saa({call, From}, Ev, Data))
           end,
-          [s6b_aar_event(), {rx_s6b_str, "s6b;1"}, {rx_access_session_termination, swm},
+          [s6b_aar_event(), {rx_s6b_str, "s6b;1"}, {rx_access_session_termination, swm, "epdg;1"},
            access_auth_request_event()]).
 
 answers_are_acknowledged_while_sar_outstanding_test() ->
@@ -1489,7 +1554,7 @@ access_str_is_postponed_while_registration_sar_outstanding_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
         From = {self(), make_ref()},
         ?assertEqual({keep_state, Data, [postpone]},
-                     state_wait_swx_saa({call, From}, {rx_access_session_termination, swm}, Data)),
+                     state_wait_swx_saa({call, From}, {rx_access_session_termination, swm, "epdg;1"}, Data)),
         ?assertEqual({keep_state, Data, [postpone]},
                      state_wait_swx_saa({call, From}, access_auth_request_event(), Data)),
         %% S6b STR too: it is answered by the state the SAA leads to, which
@@ -1501,7 +1566,7 @@ access_str_is_postponed_while_mar_outstanding_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
         From = {self(), make_ref()},
         ?assertEqual({keep_state, Data, [postpone]},
-                     state_wait_swx_maa({call, From}, {rx_access_session_termination, swm}, Data)),
+                     state_wait_swx_maa({call, From}, {rx_access_session_termination, swm, "epdg;1"}, Data)),
         ?assertEqual({keep_state, Data, [{reply, From, {error, unexpected_event}}]},
                      state_wait_swx_maa({call, From}, {rx_unknown, x}, Data)).
 
@@ -1534,7 +1599,7 @@ pgw_update_pending_data() ->
         #ue_fsm_data{imsi = "311435300070580",
                      apn = "ims",
                      access_if = swm,
-                     access_sess_active = true,
+                     swm_sessions = #{<<"epdg;1">> => swm_session("ims")},
                      s6b_resp_pid = self(),
                      s6b_pending = {"s6b;1", #{apn => "ims", agent_info => []}},
                      s6b_authz = #{non_3gpp_user_data => non_3gpp_user_data()}}.
@@ -1664,7 +1729,7 @@ pgw_update_success_adds_second_s6b_session_test() ->
         ?assertMatch(#epdg_dia_rc{result_code = 2001}, expect_s6b_aaa()).
 
 two_s6b_sessions_data() ->
-        (authenticated_data())#ue_fsm_data{access_sess_active = false,
+        (authenticated_data())#ue_fsm_data{swm_sessions = #{},
                                            s6b_sessions = #{"s6b;1" => ims_session(),
                                                             "s6b;2" => internet_session()}}.
 
@@ -1846,18 +1911,19 @@ saa_no_non_3gpp_subscription_rejects_access_authorization_test() ->
 
 failed_deregistration_sta_carries_base_result_code_test() ->
         with_fake_swm(fun() ->
-                Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}},
+                Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}, swm_sessions = #{},
+                                                          str_pending = {swm, "epdg;1"}},
                 From = {self(), make_ref()},
                 %% even with the AAA on record: a session termination is not redirected
                 SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5005,
                                         aaa_server_name = <<"aaa2.localdomain">>},
                 {next_state, state_new, _, _} =
                         state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {error, 5, SwxDiaRC}}, Data),
-                ?assertEqual({sta, "311435300070580", #epdg_dia_rc{result_code = 5003}}, expect_swm_call())
+                ?assertEqual({sta, "311435300070580", "epdg;1", #epdg_dia_rc{result_code = 5003}}, expect_swm_call())
         end).
 
 failed_deregistration_s6b_sta_carries_base_result_code_test() ->
-        Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}, access_sess_active = false,
+        Data = (authenticated_data())#ue_fsm_data{s6b_sessions = #{}, swm_sessions = #{},
                                                   s6b_resp_pid = self()},
         From = {self(), make_ref()},
         SwxDiaRC = #epdg_dia_rc{vendor_id = 10415, result_code = 5003},
@@ -2077,6 +2143,175 @@ postponed_access_str_without_access_session_is_unknown_session_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
         From = {self(), make_ref()},
         ?assertEqual({keep_state, Data, [{reply, From, {error, 5002}}]},
-                     state_new({call, From}, {rx_access_session_termination, swm}, Data)).
+                     state_new({call, From}, {rx_access_session_termination, swm, "epdg;1"}, Data)).
+
+%% SWm sessions (TS 29.273 7.1.2.3.2): an STR ends only the session it names.
+swm_data(Sessions) ->
+        (authenticated_data())#ue_fsm_data{s6b_sessions = #{}, swm_sessions = Sessions}.
+
+swm_str(SessionId, Data) ->
+        From = {self(), make_ref()},
+        {From, state_authenticated({call, From}, {rx_access_session_termination, swm, SessionId}, Data)}.
+
+swm_str_last_session_deregisters_once_test() ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                Data = swm_data(#{<<"epdg;1">> => swm_session("ims")}),
+                {From, {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]}} =
+                        swm_str("epdg;1", Data),
+                ?assertMatch({sar, {"311435300070580", 5, _, [], #{}}}, expect_swx_call()),
+                {next_state, state_new, Data2, _} =
+                        state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 5, #{}}}, Data1),
+                ?assertMatch({sta, "311435300070580", "epdg;1", #epdg_dia_rc{result_code = 2001}},
+                             expect_swm_call()),
+                ?assertEqual(undefined, Data2#ue_fsm_data.str_pending),
+                ?assertEqual(false, access_sess_active(Data2)),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end) end).
+
+swm_str_unknown_session_changes_nothing_test() ->
+        with_fake_swx(fun() ->
+                Data = swm_data(#{<<"epdg;1">> => swm_session("ims")}),
+                {From, Result} = swm_str("epdg;9", Data),
+                ?assertEqual({keep_state, Data, [{reply, From, {error, 5002}}]}, Result),
+                ?assertEqual({keep_state, Data, [{reply, From, {error, 5002}}]},
+                             state_new({call, From}, {rx_access_session_termination, swm, "epdg;9"}, Data)),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+swm_str_of_old_session_keeps_new_session_same_apn_test() ->
+        with_fake_swx(fun() ->
+                Data = swm_data(#{<<"epdg;1">> => swm_session("ims"), <<"epdg;2">> => swm_session("ims")}),
+                {From, {keep_state, Data1, [{reply, From, {ok, 2001}}]}} = swm_str("epdg;1", Data),
+                ?assertEqual(#{<<"epdg;2">> => swm_session("ims")}, Data1#ue_fsm_data.swm_sessions),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+swm_str_two_apns_deregisters_after_the_last_test() ->
+        with_fake_swx(fun() ->
+                Data = swm_data(#{<<"epdg;1">> => swm_session("ims"), <<"epdg;2">> => swm_session("internet")}),
+                %% Session-Id as a binary this time
+                {From, {keep_state, Data1, [{reply, From, {ok, 2001}}]}} = swm_str(<<"epdg;2">>, Data),
+                ?assertEqual(["ims"], active_apns(Data1)),
+                ?assertEqual(no_swx_call, expect_swx_call()),
+                {_, {next_state, state_authenticated_wait_swx_saa, _, _}} = swm_str("epdg;1", Data1),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call()),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+s6b_str_then_swm_str_deregisters_once_test() ->
+        with_fake_swx(fun() ->
+                From = {self(), make_ref()},
+                {keep_state, Data1, _} =
+                        state_authenticated({call, From}, {rx_s6b_str, "s6b;1"}, authenticated_data()),
+                ?assertEqual(no_swx_call, expect_swx_call()),
+                {_, {next_state, state_authenticated_wait_swx_saa, _, _}} = swm_str("epdg;1", Data1),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call())
+        end).
+
+swm_str_then_s6b_str_deregisters_once_test() ->
+        with_fake_swx(fun() ->
+                {From, {keep_state, Data1, [{reply, From, {ok, 2001}}]}} = swm_str("epdg;1", authenticated_data()),
+                ?assertEqual(no_swx_call, expect_swx_call()),
+                {next_state, state_authenticated_wait_swx_saa, _, _} =
+                        state_authenticated({call, From}, {rx_s6b_str, "s6b;1"}, Data1),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call())
+        end).
+
+ended_swm_session_stays_ended_after_pgw_update_test() ->
+        From = {self(), make_ref()},
+        Data = (pgw_update_pending_data())#ue_fsm_data{swm_sessions = #{}},
+        {next_state, state_authenticated, Data1, _} =
+                state_authenticated_wait_swx_saa({call, From},
+                                                 {rx_swx_saa, {ok, 13, #{non_3gpp_user_data => []}}}, Data),
+        {keep_state, Data2} = state_authenticated(enter, state_authenticated_wait_swx_saa, Data1),
+        ?assertEqual(false, access_sess_active(Data2)),
+        #epdg_dia_rc{result_code = 2001} = expect_s6b_aaa().
+
+%% An STR during a new login ends the old session, without a deregistration
+%% that would make the HSS reject the login.
+swm_str_during_new_login_test() ->
+        with_fake_swx(fun() ->
+                From = {self(), make_ref()},
+                Data = swm_data(#{<<"epdg;1">> => swm_session("ims")}),
+                {keep_state, Data1, [{reply, From, {ok, 2001}}]} =
+                        state_new({call, From}, {rx_access_session_termination, swm, "epdg;1"}, Data),
+                ?assertEqual(#{}, Data1#ue_fsm_data.swm_sessions),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+swm_login_data() ->
+        (swm_data(#{<<"epdg;1">> => swm_session("ims")}))#ue_fsm_data{
+          apn = "internet", access_session_id = "epdg;2", access_gateway_host = "epdg2.localdomain",
+          access_auth_keying_material = #{eap_msk => <<1:512>>}}.
+
+swm_login_adds_session_when_authorized_test() ->
+        with_fake_swm(fun() ->
+                From = {self(), make_ref()},
+                {next_state, state_authenticated, Data1, _} =
+                        state_wait_swx_saa({call, From},
+                                           {rx_swx_saa, {ok, 1, #{non_3gpp_user_data => non_3gpp_user_data()}}},
+                                           swm_login_data()),
+                ?assertEqual(#{<<"epdg;1">> => swm_session("ims"),
+                               <<"epdg;2">> => #{apn => "internet", epdg => "epdg2.localdomain"}},
+                             Data1#ue_fsm_data.swm_sessions),
+                ?assertMatch({dea_auth_resp, _, {ok, _}}, expect_swm_call())
+        end).
+
+failed_swm_login_keeps_other_session_and_adds_none_test() ->
+        with_fake_swm(fun() ->
+                From = {self(), make_ref()},
+                Data = swm_login_data(),
+                [begin
+                        {next_state, state_new, Data1, _} =
+                                state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data),
+                        ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions),
+                        ?assertMatch({dea_auth_resp, _, {error, _}}, expect_swm_call())
+                 end || Result <- [{error, 1, #epdg_dia_rc{vendor_id = 10415, result_code = 5450}},
+                                   {ok, 1, #{non_3gpp_user_data => []}}]] %% APN not authorized
+        end).
+
+%% A login that has not completed does not touch the sessions.
+swm_login_start_does_not_add_session_test() ->
+        with_fake_swx(fun() ->
+                From = {self(), make_ref()},
+                Data = swm_data(#{<<"epdg;1">> => swm_session("ims")}),
+                {next_state, state_wait_swx_maa, Data1, _} =
+                        state_new({call, From}, access_auth_request_event(), Data),
+                ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions),
+                ?assertMatch({mar, _}, expect_swx_call())
+        end).
+
+%% The STR is answered on its own side, whatever the latest login used.
+str_answer_goes_to_the_side_of_the_str_test() ->
+        From = {self(), make_ref()},
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                Data = (swm_data(#{<<"epdg;1">> => swm_session("ims")}))#ue_fsm_data{access_if = sta},
+                {_, {next_state, _, Data1, _}} = swm_str("epdg;1", Data),
+                _ = state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 5, #{}}}, Data1),
+                ?assertMatch({sta, _, "epdg;1", #epdg_dia_rc{result_code = 2001}}, expect_swm_call()),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call())
+        end) end).
+
+sta_login_and_str_test() ->
+        From = {self(), make_ref()},
+        with_fake_swx(fun() -> with_fake_server(aaa_diameter_sta, sta_call, fun() ->
+                Login = #ue_fsm_data{imsi = "311435300070580", access_if = sta, apn = "internet",
+                                     access_session_id = "twag;1",
+                                     access_auth_keying_material = #{eap_msk => <<1:512>>}},
+                {next_state, state_authenticated, Data, _} =
+                        state_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 1, #{}}}, Login),
+                receive {sta_call, {dea_auth_compl_resp, _, _}} -> ok after 1000 -> ?assert(false) end,
+                ?assertEqual(true, access_sess_active(Data)),
+                ?assertEqual(#{}, Data#ue_fsm_data.swm_sessions),
+                %% the STa session is not ended by an SWm STR
+                {From1, {keep_state, Data, [{reply, From1, {error, 5002}}]}} = swm_str("twag;1", Data),
+                {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
+                        state_authenticated({call, From}, {rx_access_session_termination, sta, "twag;1"}, Data),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call()),
+                {next_state, state_new, Data2, _} =
+                        state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 5, #{}}}, Data1),
+                ?assertEqual(false, access_sess_active(Data2)),
+                receive {sta_call, {sta, "311435300070580", _}} -> ok after 1000 -> ?assert(false) end
+        end) end).
 
 -endif.

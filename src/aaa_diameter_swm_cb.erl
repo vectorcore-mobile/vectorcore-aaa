@@ -76,8 +76,10 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
 
 handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'DER') ->
 	lager:info("SWm DER Rx from ~p: ~p~n", [Caps, Req]),
-	#diameter_caps{origin_host = {OH, PeerOH}, origin_realm = {OR, _}} = Caps,
+	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
+	%% The ePDG is the Origin-Host of the request: the peer may be a DRA.
 	#'DER'{'Session-Id' = SessionId,
+	       'Origin-Host' = EpdgOH,
 	       'Auth-Application-Id' = AuthAppId,
 	       'Auth-Request-Type' = AuthReqType,
 	       'User-Name' = UserNameOpt,
@@ -108,7 +110,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 			false ->
 				Result = run_pending(Imsi, dea_auth_resp,
 						     fun() -> aaa_ue_fsm:ev_rx_access_auth_request(Pid,
-								     {swm, s2b, PeerOH, SessionId, NAI, Apn, PdpTypeNr, EAP, []})
+								     {swm, s2b, EpdgOH, SessionId, NAI, Apn, PdpTypeNr, EAP, []})
 						     end),
 				Resp = dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, with_eap_context(Result, EAP, NAI))
 			end
@@ -149,12 +151,16 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 	lager:info("SWm STR Rx from ~p: ~p~n", [Caps, Req]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	#'STR'{'Session-Id' = SessionId,
+	       'Termination-Cause' = Cause,
 	       'User-Name' = UserNameOpt} = Req,
 	NAI = user_name(UserNameOpt),
 	Imsi = imsi_from_nai(NAI),
+	%% The cause is only logged, nothing depends on it.
+	lager:info("SWm STR imsi=~p session_id=~p termination_cause=~p~n", [Imsi, SessionId, Cause]),
 	Result = case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 		Pid when is_pid(Pid) ->
-			run_pending(Imsi, sta, fun() -> aaa_ue_fsm:ev_rx_access_session_termination(Pid, swm) end);
+			run_pending(Imsi, {sta, conv:session_id(SessionId)},
+				    fun() -> aaa_ue_fsm:ev_rx_access_session_termination(Pid, swm, SessionId) end);
 		undefined ->
 			{error, ?DIAMETER_UNKNOWN_SESSION_ID}
 	end,
@@ -248,7 +254,7 @@ wait_pending(dea_auth_compl_resp) ->
 	after ?PENDING_TIMEOUT_MS ->
 		{error, ?DIAMETER_UNABLE_TO_COMPLY}
 	end;
-wait_pending(sta) ->
+wait_pending({sta, _SessionId}) ->
 	receive
 	{sta, Result} -> Result
 	after ?PENDING_TIMEOUT_MS ->
@@ -772,13 +778,13 @@ pending_direct_answer_leaves_no_entry() ->
 	[begin
 		?assertEqual(Expected, run_pending("1", Kind, fun() -> Reply end)),
 		?assertEqual([], ets:tab2list(auth_req))
-	 end || Kind <- [dea_auth_resp, dea_auth_compl_resp, sta],
+	 end || Kind <- [dea_auth_resp, dea_auth_compl_resp, {sta, <<"epdg;1">>}],
 		{Reply, Expected} <- [{{ok, 2001}, 2001},
 				      {{error, 5002}, {error, 5002}},
 				      {other, other}]].
 
 pending_exception_leaves_no_entry() ->
-	?assertError(failed, run_pending("1", sta, fun() -> error(failed) end)),
+	?assertError(failed, run_pending("1", {sta, <<"epdg;1">>}, fun() -> error(failed) end)),
 	?assertEqual([], ets:tab2list(auth_req)).
 
 pending_delayed_answer_after_direct_answer() ->
@@ -791,41 +797,51 @@ pending_delayed_answer_after_direct_answer() ->
 		?assertEqual(2001, run_pending("1", Kind,
 					       fun() -> send_pending_answer(Kind, "1", 2001) end)),
 		?assertEqual([], ets:tab2list(auth_req))
-	 end || Kind <- [dea_auth_resp, dea_auth_compl_resp, sta]].
+	 end || Kind <- [dea_auth_resp, dea_auth_compl_resp, {sta, <<"epdg;1">>}]].
 
 send_pending_answer(dea_auth_resp, Imsi, Result) ->
 	aaa_diameter_swm:tx_dea_auth_response(Imsi, Result);
 send_pending_answer(dea_auth_compl_resp, Imsi, Result) ->
 	aaa_diameter_swm:tx_dea_auth_compl_response(Imsi, Result);
-send_pending_answer(sta, Imsi, Result) ->
-	aaa_diameter_swm:tx_session_termination_answer(Imsi, Result).
+send_pending_answer({sta, SessionId}, Imsi, Result) ->
+	aaa_diameter_swm:tx_session_termination_answer(Imsi, SessionId, Result).
 
 pending_two_requests_get_their_own_answer() ->
-	A = start_pending_request("1"),
-	B = start_pending_request("1"),
-	aaa_diameter_swm:tx_session_termination_answer("1", 2001),
-	?assertEqual(2001, pending_result(A)),
-	aaa_diameter_swm:tx_session_termination_answer("1", 5012),
+	A = start_pending_request("1", <<"epdg;1">>),
+	B = start_pending_request("1", <<"epdg;2">>),
+	%% by Session-Id, whatever the order of the answers; as string or binary
+	aaa_diameter_swm:tx_session_termination_answer("1", "epdg;2", 5012),
 	?assertEqual(5012, pending_result(B)),
+	aaa_diameter_swm:tx_session_termination_answer("1", <<"epdg;1">>, 2001),
+	?assertEqual(2001, pending_result(A)),
 	?assertEqual([], ets:tab2list(auth_req)).
 
 %% A request answered directly does not remove the entry of one still waiting.
 pending_cancel_keeps_other_request() ->
-	A = start_pending_request("1"),
-	{error, 5002} = run_pending("1", sta, fun() -> {error, 5002} end),
-	aaa_diameter_swm:tx_session_termination_answer("1", 2001),
+	A = start_pending_request("1", <<"epdg;1">>),
+	{error, 5002} = run_pending("1", {sta, <<"epdg;1">>}, fun() -> {error, 5002} end),
+	aaa_diameter_swm:tx_session_termination_answer("1", "epdg;1", 2001),
 	?assertEqual(2001, pending_result(A)).
 
 %% Returns once the request is registered and waits for its answer.
-start_pending_request(Imsi) ->
+start_pending_request(Imsi, SessionId) ->
 	Test = self(),
 	Pid = spawn_link(fun() ->
-		Result = run_pending(Imsi, sta, fun() -> Test ! {waiting, self()}, ok end),
+		Result = run_pending(Imsi, {sta, SessionId}, fun() -> Test ! {waiting, self()}, ok end),
 		Test ! {result, self(), Result}
 	end),
 	receive {waiting, Pid} -> Pid after 1000 -> error(not_registered) end.
 
 pending_result(Pid) ->
 	receive {result, Pid, Result} -> Result after 1000 -> no_answer end.
+
+str_without_known_user_test() ->
+	Caps = #diameter_caps{origin_host = {"aaa", "dra"}, origin_realm = {"r", "r"}},
+	[begin
+		Req = #'STR'{'Session-Id' = "epdg;1", 'Termination-Cause' = Cause, 'User-Name' = UserName},
+		{reply, #'STA'{'Session-Id' = "epdg;1", 'Result-Code' = RC}} =
+			handle_request(#diameter_packet{msg = Req, errors = []}, svc, {peer, Caps}),
+		?assertEqual(5002, RC)
+	 end || Cause <- [1, 7, 8], UserName <- [[], ["311435300070999@nai.epc"]]].
 
 -endif.

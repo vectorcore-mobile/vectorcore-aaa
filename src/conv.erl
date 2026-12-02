@@ -2,7 +2,7 @@
 
 -include("conv.hrl").
 
--export([dia_rc_success/1, nai_to_imsi/1, same_apn/2, apn_network_identifier/1]).
+-export([dia_rc_success/1, nai_to_imsi/1, session_id/1, same_apn/2, apn_network_identifier/1]).
 
 dia_rc_success(#epdg_dia_rc{result_code = 2001}) -> ok;
 dia_rc_success(#epdg_dia_rc{result_code = 2002}) -> ok;
@@ -19,6 +19,10 @@ nai_to_imsi(NAI) ->
         ImsiRev2 = string:trim(ImsiRev, leading, "@"),
         string:reverse(ImsiRev2)
     end.
+
+%% A Diameter Session-Id in one form (binary), to be used as a key.
+session_id(SessionId) when is_binary(SessionId) -> SessionId;
+session_id(SessionId) -> unicode:characters_to_binary(SessionId).
 
 %% APN comparison (TS 23.003 clause 9): the APN Network Identifier is not case
 %% sensitive, and an APN given with its Operator Identifier

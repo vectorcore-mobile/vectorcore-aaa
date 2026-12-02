@@ -54,12 +54,12 @@
 	 rx_der_auth_compl_request/2,
 	 rx_reauth_answer/2,
 	 rx_auth_request/1,
-	 rx_session_termination_request/1,
+	 rx_session_termination_request/2,
 	 rx_abort_session_answer/1]).
 -export([tx_dea_auth_response/2,
 	 tx_dea_auth_compl_response/2,
 	 tx_reauth_request/1,
-	 tx_session_termination_answer/2,
+	 tx_session_termination_answer/3,
 	 tx_as_request/1]).
 
 -define(SERVER, ?MODULE).
@@ -131,8 +131,8 @@ tx_dea_auth_compl_response(Imsi, Result) ->
 tx_reauth_request(Imsi) ->
 	_Result = gen_server:call(?SERVER, {rar, Imsi}).
 
-tx_session_termination_answer(Imsi, Result) ->
-	_Result = gen_server:call(?SERVER, {sta, Imsi, Result}).
+tx_session_termination_answer(Imsi, SessionId, Result) ->
+	_Result = gen_server:call(?SERVER, {sta, Imsi, SessionId, Result}).
 
 tx_as_request(Imsi) ->
 	_result = gen_server:call(?SERVER, {asr, Imsi}).
@@ -153,8 +153,8 @@ rx_reauth_answer(Imsi, Result) ->
 rx_auth_request(Imsi) ->
 	gen_server:cast(?SERVER, {aar, Imsi}).
 
-rx_session_termination_request(Imsi) ->
-	gen_server:cast(?SERVER, {str, Imsi}).
+rx_session_termination_request(Imsi, SessionId) ->
+	gen_server:cast(?SERVER, {str, Imsi, SessionId}).
 
 rx_abort_session_answer(Imsi) ->
 	gen_server:cast(?SERVER, {asa, Imsi}).
@@ -200,10 +200,10 @@ handle_cast({aar, Imsi}, State) ->
 	end,
 	{noreply, State};
 
-handle_cast({str, Imsi}, State) ->
+handle_cast({str, Imsi, SessionId}, State) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		case aaa_ue_fsm:ev_rx_access_session_termination(Pid, swm) of
+		case aaa_ue_fsm:ev_rx_access_session_termination(Pid, swm, SessionId) of
 		ok -> ok; % Answering delayed due to SAR+SAA towards HSS.
 		{ok, DiaRC} when is_integer(DiaRC) ->
 			ok = ok;
@@ -255,8 +255,8 @@ handle_call({rar, Imsi}, _From, State) ->
 	Ret = diameter_call(RAR, State),
 	{reply, Ret, State};
 
-handle_call({sta, Imsi, DiaRC}, _From, State) ->
-	notify_pending(State, sta, Imsi, {sta, DiaRC},
+handle_call({sta, Imsi, SessionId, DiaRC}, _From, State) ->
+	notify_pending(State, {sta, conv:session_id(SessionId)}, Imsi, {sta, DiaRC},
 		       fun() -> ok end),
 	{reply, ok, State};
 
