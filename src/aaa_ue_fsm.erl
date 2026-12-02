@@ -348,6 +348,12 @@ tx_access_auth_complete_response(Data, Result) ->
                     [Data#ue_fsm_data.access_if, Result]),
         {error, unsupported_access_if}.
 
+%% Answer the request waiting for the SAR REGISTRATION of a rejected login.
+tx_access_login_rejected(#ue_fsm_data{access_if = swm, access_auth_keying_material = #{eap_msk := _}} = Data, Error) ->
+        tx_access_auth_response(Data, Error);
+tx_access_login_rejected(Data, Error) ->
+        tx_access_auth_complete_response(Data, Error).
+
 tx_access_reauth_request(#ue_fsm_data{access_if = swm, imsi = Imsi}) ->
         aaa_diameter_swm:tx_reauth_request(Imsi);
 tx_access_reauth_request(#ue_fsm_data{access_if = sta, imsi = Imsi}) ->
@@ -405,9 +411,32 @@ usable_mip6_agent_info(_) ->
 pgw_sess_active(#ue_fsm_data{s6b_sessions = Sessions}) ->
         map_size(Sessions) > 0.
 
+any_sess_active(Data) ->
+        access_sess_active(Data) orelse pgw_sess_active(Data).
+
+%% The HSS ends the user while a login is in progress. Sessions that are already
+%% active are torn down as in state_authenticated (and the login is rejected);
+%% without any there is nobody to inform.
+handle_swx_rtr_during_login(From, Data, RejectLogin) ->
+        case any_sess_active(Data) of
+        true ->
+                RejectLogin(),
+                {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]};
+        false ->
+                {stop_and_reply, normal, [{reply,From,ok}], Data}
+        end.
+
+handle_swx_ppr_state_new(N3UAopt, Data) ->
+        Data1 = store_ppr_user_data(N3UAopt, Data),
+        case any_sess_active(Data) of
+        true -> handle_swx_ppr_authenticated(Data, Data1);
+        false -> ok
+        end,
+        Data1.
+
 %% An access STR ended a session: Data is with it, Data1 without it.
 release_access_session(From, AccessIf, SessionId, Data, Data1) ->
-        case access_sess_active(Data1) orelse pgw_sess_active(Data1) of
+        case any_sess_active(Data1) of
         true -> %% Other sessions are still active, no need to send SAR Type=USER_DEREGISTRATION
                 lager:info("ue_fsm state_authenticated event=rx_access_session_termination session_id=~p: "
                            "other SWm sessions=~p sta_active=~p S6b sessions=~p, skip updating the HSS~n",
@@ -865,22 +894,35 @@ state_new({call, From}, {rx_access_session_termination, AccessIf, _SessionId}, D
                    [AccessIf, Data]),
         {keep_state, Data, [{reply,From,{error, 5002}}]}; %% UNKNOWN_SESSION_ID
 
-%% SWx PPR with no authenticated session (e.g. between MAR and SAR, or after a
-%% deregistration): nothing to re-authorize. The profile is downloaded again by
-%% the SAR at the next registration.
+%% Sessions can still be active here while a new login is in progress: they are
+%% re-authorized as in state_authenticated. With no session (e.g. between MAR
+%% and SAR, or after a deregistration) there is nothing to re-authorize; the
+%% profile is downloaded again by the SAR at the next registration.
 state_new({call, From}, {rx_swx_ppr, N3UAopt}, Data) ->
-        lager:info("ue_fsm state_new event=rx_swx_ppr without authenticated session, nothing to re-authorize, ~p~n",
-                   [Data]),
-        {keep_state, store_ppr_user_data(N3UAopt, Data), [{reply,From,ok}]};
+        lager:info("ue_fsm state_new event=rx_swx_ppr active sessions=~p~n", [any_sess_active(Data)]),
+        {keep_state, handle_swx_ppr_state_new(N3UAopt, Data), [{reply,From,ok}]};
 state_new(internal, {rx_swx_ppr, N3UAopt}, Data) ->
-        lager:info("ue_fsm state_new event=rx_swx_ppr (deferred) without authenticated session, nothing to re-authorize, ~p~n",
-                   [Data]),
-        {keep_state, store_ppr_user_data(N3UAopt, Data)};
+        lager:info("ue_fsm state_new event=rx_swx_ppr (deferred) active sessions=~p~n", [any_sess_active(Data)]),
+        {keep_state, handle_swx_ppr_state_new(N3UAopt, Data)};
+
+%% Answers to re-authorizations of active sessions, as in state_authenticated.
+state_new({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
+        lager:info("ue_fsm state_new event=rx_access_reauth_answer access_if=~p result=~p~n", [AccessIf, Result]),
+        {keep_state, Data, [{reply,From,ok}]};
+state_new({call, From}, {rx_s6b_raa, Result}, Data) ->
+        lager:info("ue_fsm state_new event=rx_s6b_raa ~p~n", [Result]),
+        {keep_state, Data, [{reply,From,ok}]};
+state_new({call, From}, {rx_access_auth_request_cmd, AccessIf}, Data) ->
+        lager:info("ue_fsm state_new event=rx_access_auth_request_cmd access_if=~p~n", [AccessIf]),
+        Reply = case access_sess_active(Data) of
+                true -> ok;
+                false -> {error, no_access_session}
+                end,
+        {keep_state, Data, [{reply,From,Reply}]};
 
 state_new({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [Data]),
-        %% No need to inform anybody else, tear down FSM:
-        {stop_and_reply, normal, [{reply,From,ok}], Data}.
+        handle_swx_rtr_during_login(From, Data, fun() -> ok end).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_wait_swx_maa:
@@ -912,8 +954,7 @@ state_wait_swx_maa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOp
 
 state_wait_swx_maa({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_wait_swx_maa event=rx_swx_rtr ~p~n", [Data]),
-        %% No need to inform anybody else, tear down FSM:
-        {stop_and_reply, normal, [{reply,From,ok}], Data};
+        handle_swx_rtr_during_login(From, Data, fun() -> tx_access_auth_response(Data, {error, 5003}) end);
 
 state_wait_swx_maa({call, From}, Ev, Data) ->
         handle_event_while_waiting_for_swx(state_wait_swx_maa, From, Ev, Data);
@@ -935,12 +976,7 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                 %% the access authorization is rejected.
                 DiaRC = dia_rc_from_swx_error(SwxDiaRC),
                 log_swx_rejection(Data, "SAR REGISTRATION", SwxDiaRC, DiaRC),
-                case {Data#ue_fsm_data.access_if, maps:is_key(eap_msk, Data#ue_fsm_data.access_auth_keying_material)} of
-                {swm, true} ->
-                        tx_access_auth_response(Data, {error, DiaRC});
-                _ ->
-                        tx_access_auth_complete_response(Data, {error, DiaRC})
-                end,
+                tx_access_login_rejected(Data, {error, DiaRC}),
                 Data1 = Data#ue_fsm_data{access_auth_keying_material = #{}},
                 {next_state, state_new, Data1, [{reply,From,ok}]};
         {ok, _SAType, ResInfo} ->
@@ -973,8 +1009,7 @@ state_wait_swx_saa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOp
 
 state_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_swx_rtr ~p~n", [Data]),
-        %% No need to inform anybody else, tear down FSM:
-        {stop_and_reply, normal, [{reply,From,ok}], Data};
+        handle_swx_rtr_during_login(From, Data, fun() -> tx_access_login_rejected(Data, {error, 5003}) end);
 
 state_wait_swx_saa({call, From}, Ev, Data) ->
         handle_event_while_waiting_for_swx(state_wait_swx_saa, From, Ev, Data);
@@ -2313,5 +2348,66 @@ sta_login_and_str_test() ->
                 ?assertEqual(false, access_sess_active(Data2)),
                 receive {sta_call, {sta, "311435300070580", _}} -> ok after 1000 -> ?assert(false) end
         end) end).
+
+%% HSS requests during a new login, with sessions that are already active.
+rtr_during_login_tears_down_active_sessions_test() ->
+        From = {self(), make_ref()},
+        Active = [authenticated_data(),
+                  swm_data(#{<<"epdg;1">> => swm_session("ims")}),    %% SWm only
+                  two_s6b_sessions_data()],                           %% S6b only
+        with_fake_swm(fun() ->
+                [begin
+                        ?assertEqual({next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply, From, ok}]},
+                                     StateFun({call, From}, rx_swx_rtr, Data)),
+                        ?assertEqual(Answer, expect_swm_call())
+                 end || Data <- Active,
+                        {StateFun, Answer} <-
+                                [{fun state_new/3, no_swm_call},
+                                 {fun state_wait_swx_maa/3, {dea_auth_resp, "311435300070580", {error, 5003}}},
+                                 {fun state_wait_swx_saa/3, {dea_auth_compl_resp, "311435300070580", {error, 5003}}}]],
+                %% the SWm login with EAP keys waits for dea_auth_resp
+                Data1 = swm_login_data(),
+                {next_state, state_dereg_net_initiated_wait_s6b_asa, _, _} =
+                        state_wait_swx_saa({call, From}, rx_swx_rtr, Data1),
+                ?assertEqual({dea_auth_resp, "311435300070580", {error, 5003}}, expect_swm_call())
+        end).
+
+rtr_during_login_without_active_session_stops_test() ->
+        From = {self(), make_ref()},
+        Data = #ue_fsm_data{imsi = "311435300070580", access_if = swm},
+        [?assertEqual({stop_and_reply, normal, [{reply, From, ok}], Data},
+                      StateFun({call, From}, rx_swx_rtr, Data))
+         || StateFun <- [fun state_new/3, fun state_wait_swx_maa/3, fun state_wait_swx_saa/3]].
+
+ppr_during_login_reauthorizes_active_sessions_test() ->
+        From = {self(), make_ref()},
+        Old = n3ua([ims_config([])]),
+        Data = (ppr_data(Old))#ue_fsm_data{apn = "internet"}, %% APN of the new login
+        with_fake_reauth_servers(fun() ->
+                New = n3ua([ims_config(pgw_agent_info())], [trace_info]),
+                {keep_state, Data1, [{reply, From, ok}]} = state_new({call, From}, {rx_swx_ppr, New}, Data),
+                ?assertEqual(New, stored_user_data(Data1)),
+                ?assertEqual({rar, "311435300070580"}, expect_swm_call()),
+                ?assertMatch({rar, "s6b;1", _, _}, expect_s6b_call()),
+                %% deferred while the MAA was pending
+                {keep_state, Data1} = state_new(internal, {rx_swx_ppr, New}, Data),
+                ?assertEqual({rar, "311435300070580"}, expect_swm_call()),
+                ?assertMatch({rar, "s6b;1", _, _}, expect_s6b_call()),
+                %% no active session: stored only
+                Data2 = Data#ue_fsm_data{swm_sessions = #{}, s6b_sessions = #{}},
+                {keep_state, Data3, [{reply, From, ok}]} = state_new({call, From}, {rx_swx_ppr, New}, Data2),
+                ?assertEqual(New, stored_user_data(Data3)),
+                ?assertEqual(no_swm_call, expect_swm_call()),
+                ?assertEqual(no_s6b_call, expect_s6b_call())
+        end).
+
+reauth_answers_during_login_are_acknowledged_test() ->
+        From = {self(), make_ref()},
+        Data = authenticated_data(),
+        [?assertEqual({keep_state, Data, [{reply, From, ok}]}, state_new({call, From}, Ev, Data))
+         || Ev <- [{rx_access_reauth_answer, swm, 2001}, {rx_s6b_raa, ok}, {rx_access_auth_request_cmd, swm}]],
+        Data1 = #ue_fsm_data{imsi = "311435300070580"},
+        ?assertEqual({keep_state, Data1, [{reply, From, {error, no_access_session}}]},
+                     state_new({call, From}, {rx_access_auth_request_cmd, swm}, Data1)).
 
 -endif.
