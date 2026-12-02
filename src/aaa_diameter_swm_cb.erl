@@ -92,7 +92,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 	PdpTypeNr = maps:get(pdp_type_nr, EAP, 33),
 	case aaa_eap_aka:terminal_failure(maps:get(authorization, EAP, undefined)) of
 	true ->
-		stop_fsm(Imsi),
+		auth_failure(Imsi, SessionId),
 		Resp = dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI,
 				    with_eap_context({error, ?DIAMETER_AUTHORIZATION_REJECTED}, EAP, NAI));
 	false ->
@@ -218,10 +218,11 @@ get_or_start_fsm(Imsi) ->
 		Pid
 	end.
 
-stop_fsm(Imsi) ->
+%% The UE ended the EAP exchange of this session.
+auth_failure(Imsi, SessionId) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		aaa_ue_fsm:stop(Pid);
+		aaa_ue_fsm:ev_rx_access_auth_failure(Pid, SessionId);
 	undefined ->
 		ok
 	end.
@@ -843,5 +844,28 @@ str_without_known_user_test() ->
 			handle_request(#diameter_packet{msg = Req, errors = []}, svc, {peer, Caps}),
 		?assertEqual(5002, RC)
 	 end || Cause <- [1, 7, 8], UserName <- [[], ["311435300070999@nai.epc"]]].
+
+% An EAP Authentication-Reject is passed to the UE FSM, which is not stopped.
+ue_auth_reject_is_passed_to_fsm_test() ->
+	Imsi = "311435300070598",
+	Test = self(),
+	Fsm = spawn(fun() ->
+		receive {'$gen_call', From, Req} ->
+			gen_statem:reply(From, ok),
+			Test ! {fsm_call, Req}
+		end
+	end),
+	true = register(aaa_ue_fsm:get_server_name_by_imsi(Imsi), Fsm),
+	Reject = <<2, 1, 8:16, 23, 2, 0:16>>,
+	Caps = #diameter_caps{origin_host = {"aaa", "dra"}, origin_realm = {"r", "r"}},
+	Req = #'DER'{'Session-Id' = "gw;1", 'Auth-Application-Id' = 1, 'Origin-Host' = "gw",
+		     'Origin-Realm' = "r", 'Destination-Realm' = "r", 'Auth-Request-Type' = 1,
+		     'User-Name' = [Imsi], 'EAP-Payload' = Reject},
+	{reply, #'DEA'{'Result-Code' = RC}} =
+		handle_request(#diameter_packet{msg = Req, errors = []}, svc, {peer, Caps}),
+	?assertEqual(?DIAMETER_AUTHORIZATION_REJECTED, RC),
+	receive {fsm_call, Call} -> ?assertEqual({rx_access_auth_failure, "gw;1"}, Call)
+	after 1000 -> ?assert(false)
+	end.
 
 -endif.

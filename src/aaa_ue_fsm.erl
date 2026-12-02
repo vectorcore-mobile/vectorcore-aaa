@@ -48,7 +48,7 @@
 -export([usable_mip6_agent_info/1]).
 -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
          ev_rx_access_reauth_answer/2, ev_rx_access_auth_request_cmd/2,
-         ev_rx_access_session_termination/3, ev_rx_access_abort_session_answer/2,
+         ev_rx_access_auth_failure/2, ev_rx_access_session_termination/3, ev_rx_access_abort_session_answer/2,
          ev_rx_swm_der_auth_req/2, ev_rx_swm_der_auth_compl/2,
          ev_rx_swm_reauth_answer/2, ev_rx_swm_auth_request/1,
          ev_rx_swm_str/2, ev_rx_swm_asa/1,
@@ -170,6 +170,16 @@ ev_rx_access_auth_complete(Pid, {AccessIf, Apn, Result}) ->
         lager:info("ue_fsm ev_rx_access_auth_complete access_if=~p~n", [AccessIf]),
         try
                 gen_statem:call(Pid, {rx_access_auth_complete, AccessIf, Apn, Result})
+        catch
+        exit:Err ->
+                {error, Err}
+        end.
+
+%% The UE ended the EAP exchange of the access session SessionId.
+ev_rx_access_auth_failure(Pid, SessionId) ->
+        lager:info("ue_fsm ev_rx_access_auth_failure session_id=~p~n", [SessionId]),
+        try
+                gen_statem:call(Pid, {rx_access_auth_failure, SessionId})
         catch
         exit:Err ->
                 {error, Err}
@@ -311,6 +321,11 @@ sta_access_authenticated(Data) ->
 %% The access is authenticated and authorized: the login succeeded.
 login_succeeded(Data) ->
         add_access_session(Data#ue_fsm_data{dereg_due = false}).
+
+same_session(_SessionId, undefined) ->
+        false;
+same_session(SessionIdA, SessionIdB) ->
+        conv:session_id(SessionIdA) =:= conv:session_id(SessionIdB).
 
 %% A login is in progress from its EAP challenge to its result.
 login_in_progress(#ue_fsm_data{access_auth_tuple = Tuple}) ->
@@ -882,6 +897,18 @@ state_new({call, From}, {rx_access_auth_request, AccessIf, AccessType, GatewayHo
 	        end
 	        end;
 
+state_new({call, From}, {rx_access_auth_failure, SessionId}, Data) ->
+        lager:info("ue_fsm state_new event=rx_access_auth_failure session_id=~p~n", [SessionId]),
+        OtherLogin = login_in_progress(Data) andalso not same_session(SessionId, Data#ue_fsm_data.access_session_id),
+        case {OtherLogin, any_sess_active(Data) orelse Data#ue_fsm_data.dereg_due} of
+        {true, _} -> %% not the login in progress
+                {keep_state, Data, [{reply,From,ok}]};
+        {false, true} ->
+                login_failed(Data, [{reply,From,ok}]);
+        {false, false} -> %% Nothing left, tear down FSM:
+                {stop_and_reply, normal, [{reply,From,ok}], Data}
+        end;
+
 state_new({call, From}, {rx_access_auth_complete, AccessIf, Apn, _Result}, Data) ->
         lager:info("ue_fsm state_new event=rx_access_auth_complete access_if=~p apn=~p, ~p~n",
                    [AccessIf, Apn, Data]),
@@ -1159,6 +1186,11 @@ state_authenticated({call, From}, {rx_s6b_raa, Result}, Data) ->
         %% SWx PPA was already answered immediately when PPR was received, nothing to do here.
         {keep_state, Data, [{reply,From,ok}]};
 
+%% No login in progress: nothing to end.
+state_authenticated({call, From}, {rx_access_auth_failure, SessionId}, Data) ->
+        lager:info("ue_fsm state_authenticated event=rx_access_auth_failure session_id=~p ignored~n", [SessionId]),
+        {keep_state, Data, [{reply,From,ok}]};
+
 state_authenticated({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_swx_rtr ~p~n", [Data]),
         case {pgw_sess_active(Data), access_sess_active(Data)} of
@@ -1390,6 +1422,8 @@ swx_wait_action(rx_s6b_aar) -> postpone;
 swx_wait_action(rx_s6b_str) -> postpone;
 swx_wait_action(rx_access_auth_request) -> postpone;
 swx_wait_action(rx_access_session_termination) -> postpone;
+%% It belongs to an earlier challenge than the one being prepared or answered.
+swx_wait_action(rx_access_auth_failure) -> ack;
 swx_wait_action(rx_access_reauth_answer) -> ack;
 swx_wait_action(rx_access_auth_request_cmd) -> ack;
 swx_wait_action(rx_s6b_raa) -> ack;
@@ -2612,5 +2646,48 @@ failed_sta_login_leaves_no_session_test() ->
                 ?assertEqual(false, any_sess_active(Data1)),
                 receive {sta_call, _} -> ok after 1000 -> ?assert(false) end
         end).
+
+%% The UE ends the EAP exchange (Authentication-Reject, Client-Error).
+auth_failure_keeps_live_session_test() ->
+        with_login_fsm(fun(Pid) ->
+                ok = ev_rx_access_auth_failure(Pid, "sess;1"),
+                {state_authenticated, Data} = sys:get_state(Pid),
+                ?assertEqual([<<"epdg;1">>], maps:keys(Data#ue_fsm_data.swm_sessions)),
+                ?assertEqual(false, login_in_progress(Data)),
+                ?assertEqual(no_swx_call, expect_swx_call()),
+                %% again, with no login in progress
+                ok = ev_rx_access_auth_failure(Pid, <<"sess;1">>),
+                ?assertEqual({state_authenticated, Data}, sys:get_state(Pid))
+        end).
+
+auth_failure_of_another_session_keeps_login_test() ->
+        with_login_fsm(fun(Pid) ->
+                State = sys:get_state(Pid),
+                ok = ev_rx_access_auth_failure(Pid, "other;1"),
+                ?assertEqual(State, sys:get_state(Pid))
+        end).
+
+auth_failure_after_last_str_deregisters_test() ->
+        with_login_fsm(fun(Pid) ->
+                last_str(Pid),
+                ok = ev_rx_access_auth_failure(Pid, <<"sess;1">>),
+                expect_one_dereg(Pid)
+        end).
+
+auth_failure_without_session_stops_test() ->
+        {ok, Pid} = gen_statem:start(?MODULE, "311435300070580", []),
+        Ref = monitor(process, Pid),
+        ok = ev_rx_access_auth_failure(Pid, "sess;1"),
+        receive {'DOWN', Ref, process, Pid, Reason} -> ?assertEqual(normal, Reason)
+        after 1000 -> ?assert(false)
+        end.
+
+auth_failure_while_waiting_for_swx_is_ignored_test() ->
+        From = {self(), make_ref()},
+        Data = authenticated_data(),
+        [?assertEqual({keep_state, Data, [{reply, From, ok}]},
+                      StateFun({call, From}, {rx_access_auth_failure, "sess;1"}, Data))
+         || StateFun <- [fun state_wait_swx_maa/3, fun state_wait_swx_saa/3,
+                         fun state_authenticated_wait_swx_saa/3]].
 
 -endif.
