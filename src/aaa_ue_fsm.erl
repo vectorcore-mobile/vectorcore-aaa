@@ -889,19 +889,14 @@ callback_mode() ->
 %% Calls the function of the current state. A crash report prints the exception
 %% with the arguments of the failed function: no key material there.
 handle_event(EventType, Event, State, Data) ->
-        try
-                ?MODULE:State(EventType, Event, Data)
-        catch
-        Class:Reason:Stacktrace ->
-                erlang:raise(Class, aaa_log:safe(Reason), aaa_log:safe(Stacktrace))
-        end.
+        aaa_log:guard(fun() -> ?MODULE:State(EventType, Event, Data) end).
 
 %% Crash reports and sys:get_status/1.
 format_status(Status) ->
-        maps:map(fun(_Key, Value) -> aaa_log:safe(Value) end, Status).
+        aaa_log:format_status(Status).
 
 terminate(Reason, State, Data) ->
-        lager:info("terminating ~p with reason ~p state=~p, ~p~n", [?MODULE, aaa_log:safe(Reason), State, aaa_log:safe(Data)]),
+        lager:info("terminating ~p with reason ~p state=~p, ~p~n", [?MODULE, aaa_log:crash_safe(Reason), State, aaa_log:safe(Data)]),
         ok.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -2958,6 +2953,12 @@ has_secret_finds_it_test() ->
 crash_report_has_no_keys_test() ->
         %% no clause for this event: the arguments of state_new are in the report
         Log = crash({rx_swx_maa, {ok, [(secret_data())#ue_fsm_data.access_auth_tuple]}}),
+        ?assertMatch({_, _}, binary:match(Log, <<"function_clause">>)),
+        ?assertEqual(false, has_secret(Log)).
+
+%% Keys that nothing marks as such.
+crash_report_has_no_raw_bytes_test() ->
+        Log = crash({rx_unknown, secret(), binary_to_list(secret())}),
         ?assertMatch({_, _}, binary:match(Log, <<"function_clause">>)),
         ?assertEqual(false, has_secret(Log)).
 

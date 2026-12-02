@@ -40,7 +40,10 @@ peer_down(_SvcName, Peer, State) ->
 pick_peer([Peer | _], _, _SvcName, _State) ->
 	{ok, Peer}.
 
-prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, 'RAR') ->
+prepare_request(Packet, SvcName, Peer) ->
+	aaa_log:guard(fun() -> do_prepare_request(Packet, SvcName, Peer) end).
+
+do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, 'RAR') ->
 	#diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'RAR'{'Origin-Host' = OH,
 			'Origin-Realm' = OR,
@@ -48,7 +51,7 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, '
 			'Destination-Host' = DH},
 	lager:debug("STa prepare RAR: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg};
-prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, 'ASR') ->
+do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, 'ASR') ->
 	#diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'ASR'{'Origin-Host' = OH,
 			'Origin-Realm' = OR,
@@ -60,11 +63,17 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, '
 prepare_retransmit(Packet, SvcName, Peer) ->
 	prepare_request(Packet, SvcName, Peer).
 
-handle_error(Reason, Request, _SvcName, _Peer) ->
+handle_error(Reason, Request, SvcName, Peer) ->
+	aaa_log:guard(fun() -> do_handle_error(Reason, Request, SvcName, Peer) end).
+
+do_handle_error(Reason, Request, _SvcName, _Peer) ->
 	lager:error("STa request error ~p for ~p~n", [aaa_log:safe(Reason), aaa_log:safe(Request)]),
 	{answer_message, ?DIAMETER_UNABLE_TO_COMPLY}.
 
-handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps})
+handle_request(Packet, SvcName, Peer) ->
+	aaa_log:guard(fun() -> do_handle_request(Packet, SvcName, Peer) end).
+
+do_handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps})
 		when is_record(Req, 'DER'), Errors =/= [] ->
 	lager:error("STa malformed DER from ~p errors ~p: ~p~n", [Caps, aaa_log:safe(Errors), aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
@@ -77,7 +86,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
 	lager:info("STa DEA error Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'DER') ->
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'DER') ->
 	lager:info("STa DER Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, PeerOH}, origin_realm = {OR, _}} = Caps,
 	#'DER'{'Session-Id' = SessionId,
@@ -120,7 +129,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 	lager:info("STa DEA Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'AAR') ->
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'AAR') ->
 	lager:info("STa AAR Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	#'AAR'{'Session-Id' = SessionId,
@@ -148,7 +157,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 	lager:info("STa AAA Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'STR') ->
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'STR') ->
 	lager:info("STa STR Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	#'STR'{'Session-Id' = SessionId,
@@ -168,16 +177,19 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 	lager:info("STa STA Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
-handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, Peer)
+do_handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, Peer)
 		when is_record(Req, 'AAR'); is_record(Req, 'STR') ->
 	lager:error("STa malformed request from ~p errors ~p: ~p~n", [Peer, aaa_log:safe(Errors), aaa_log:safe(Req)]),
 	{answer_message, ?DIAMETER_UNABLE_TO_COMPLY};
 
-handle_request(Packet, _SvcName, Peer) ->
+do_handle_request(Packet, _SvcName, Peer) ->
 	lager:error("STa unexpected request from ~p: ~p~n", [Peer, aaa_log:safe(Packet)]),
 	{answer_message, ?DIAMETER_UNABLE_TO_COMPLY}.
 
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'RAA') ->
+handle_answer(Packet, Request, SvcName, Peer) ->
+	aaa_log:guard(fun() -> do_handle_answer(Packet, Request, SvcName, Peer) end).
+
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'RAA') ->
 	lager:info("STa RAA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
 	#'RAR'{'User-Name' = [NAI]} = Request,
 	Imsi = imsi_from_nai(NAI),
@@ -190,7 +202,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
 	end,
 	{ok, Msg};
 
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'ASA') ->
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'ASA') ->
 	lager:info("STa ASA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
 	#'ASR'{'User-Name' = [NAI]} = Request,
 	Imsi = imsi_from_nai(NAI),
@@ -202,7 +214,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
 	end,
 	{ok, Msg};
 
-handle_answer(#diameter_packet{msg = Msg}, _Request, _SvcName, Peer) ->
+do_handle_answer(#diameter_packet{msg = Msg}, _Request, _SvcName, Peer) ->
 	lager:notice("STa unexpected answer from ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
 	{ok, Msg}.
 

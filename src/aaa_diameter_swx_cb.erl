@@ -64,7 +64,10 @@ pick_peer([Peer | _], _, _SvcName, _State, _ExtraPars) ->
     {ok, Peer}.
 
 %% prepare_request/3
-prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
+prepare_request(Packet, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_prepare_request(Packet, SvcName, Peer) end).
+
+do_prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
   when is_list(Avps) ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
     {send,
@@ -75,7 +78,10 @@ prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
       {'Destination-Realm', DR}
       | Avps]}.
 % TODO: is there a simple way to capture all the following requests?
-prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
+prepare_request(Packet, SvcName, Peer, Extra) ->
+    aaa_log:guard(fun() -> do_prepare_request(Packet, SvcName, Peer, Extra) end).
+
+do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
 		when is_record(Req, 'MAR') ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'MAR'{'Origin-Host' = OH,
@@ -84,7 +90,7 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
                'Destination-Realm' = DR},
 	{send, Msg};
 %% prepare_request/4
-prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
+do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
 		when is_record(Req, 'SAR') ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'SAR'{'Origin-Host' = OH,
@@ -105,7 +111,10 @@ prepare_retransmit(Packet, SvcName, Peer, ExtraPars) ->
 %% handle_request/3
 
 %% 3GPP TS 29.273 8.2.2.2 HSS Initiated Update of User Profile Procedure
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'PPR') ->
+handle_request(Packet, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_handle_request(Packet, SvcName, Peer) end).
+
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'PPR') ->
     lager:info("SWx Rx PPR from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
     #diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
     #'PPR'{'Session-Id' = SessionId,
@@ -135,7 +144,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
     {reply, Resp};
 
 %% 3GPP TS 29.273 8.2.2.4 Network Initiated De-Registration by HSS Procedure
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'RTR') ->
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'RTR') ->
     lager:info("SWx Rx RTR from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
     #diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
     #'RTR'{'Session-Id' = SessionId,
@@ -184,12 +193,15 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
     lager:info("SWx Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
     {reply, Resp};
 
-handle_request(Msg, _SvcName, Peer) ->
+do_handle_request(Msg, _SvcName, Peer) ->
     lager:error("SWx Rx unexpected msg from ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
     erlang:error({unexpected, ?MODULE, ?LINE}).
 
 %% handle_answer/4
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'MAA')  ->
+handle_answer(Packet, Request, SvcName, Peer, ReqPid) ->
+    aaa_log:guard(fun() -> do_handle_answer(Packet, Request, SvcName, Peer, ReqPid) end).
+
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'MAA')  ->
     lager:info("SWx Rx MAA ~p: ~p/ Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     #'MAA'{'Result-Code' = ResultCodeOpt,
            'Experimental-Result' = ExperimentalResultOpt,
@@ -208,7 +220,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, 
     end,
     {ok, Msg};
 
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'SAA')  ->
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'SAA')  ->
     lager:info("SWx Rx SAA ~p: ~p/ Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     % Recover fields from originating request:
     #'SAR'{'Server-Assignment-Type' = SAType} = Request,
@@ -231,19 +243,25 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
     end,
     {ok, Msg}.
 
-handle_answer(#diameter_packet{msg = Msg, errors = []}, _Request, _SvcName, Peer) ->
+handle_answer(Packet, Request, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_handle_answer(Packet, Request, SvcName, Peer) end).
+
+do_handle_answer(#diameter_packet{msg = Msg, errors = []}, _Request, _SvcName, Peer) ->
     lager:info("SWx Rx ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
     {ok, Msg};
 
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer) ->
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer) ->
     lager:info("SWx Rx ~p: ~p / Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     {error, Errors}.
 
 %% handle_error/4
-handle_error(Reason, Request, _SvcName, _Peer) when is_list(Request) ->
+handle_error(Reason, Request, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_handle_error(Reason, Request, SvcName, Peer) end).
+
+do_handle_error(Reason, Request, _SvcName, _Peer) when is_list(Request) ->
     lager:error("SWx error: ~p~n", [aaa_log:safe(Reason)]),
     {error, Reason};
-handle_error(Reason, _Request, _SvcName, _Peer) ->
+do_handle_error(Reason, _Request, _SvcName, _Peer) ->
     lager:error("SWx error: ~p~n", [aaa_log:safe(Reason)]),
     {error, Reason}.
 %% handle_error/5
@@ -251,7 +269,10 @@ handle_error(Reason, _Request, _SvcName, _Peer) ->
 %% (detach) gets no answer (timeout, failover, peer gone). The UE FSM that sent
 %% it is waiting for the answer, so hand it a failure; otherwise it would wait
 %% forever, with every request postponed behind it.
-handle_error(Reason, Request, _SvcName, _Peer, ReqPid) ->
+handle_error(Reason, Request, SvcName, Peer, ReqPid) ->
+    aaa_log:guard(fun() -> do_handle_error(Reason, Request, SvcName, Peer, ReqPid) end).
+
+do_handle_error(Reason, Request, _SvcName, _Peer, ReqPid) ->
     lager:error("SWx error: ~p, request ~p, ReqPid: ~p~n", [aaa_log:safe(Reason), request_name(Request), ReqPid]),
     notify_fsm_no_answer(request_msg(Request), ReqPid),
     {error, Reason}.
