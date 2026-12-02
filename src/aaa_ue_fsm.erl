@@ -65,6 +65,8 @@
 -define(TIMEOUT_VAL_WAIT_S6b_ANSWER, 10000).
 -define(TIMEOUT_VAL_WAIT_SWm_ANSWER, 10000).
 -define(TIMEOUT_VAL_WAIT_S6b_AAR_AUTH, 30000).
+%% A login whose UE does not answer the EAP challenge within this time is abandoned.
+-define(TIMEOUT_VAL_LOGIN_ABANDONED, 60000).
 -define(EAP_CODE_RESPONSE, 2).
 -define(EAP_TYPE_AKA, 23).
 -define(EAP_TYPE_AKA_PRIME, 50).
@@ -85,6 +87,9 @@
 	        swm_sessions = #{}         :: map(),
 	        %% Access STR waiting for its SAR USER_DEREGISTRATION answer.
 	        str_pending                :: {swm | sta, SessionId :: term()} | undefined,
+	        %% The last session ended during a login: SAR USER_DEREGISTRATION is
+	        %% due if that login does not succeed.
+	        dereg_due = false          :: boolean(),
 	        access_auth_identity        :: binary() | undefined,
 	        access_auth_tuple          :: #epdg_auth_tuple{} | undefined,
 	        access_auth_keying_material = #{} :: map(),
@@ -297,13 +302,52 @@ finalize_access_auth(#ue_fsm_data{access_auth_final = true} = Data, {ok, _AuthTu
 finalize_access_auth(Data, _Result) ->
 	        Data.
 
-%% A SWm session only becomes active with its SAA, see add_access_session/1.
+%% A SWm session only becomes active with its SAA, see login_succeeded/1.
 sta_access_authenticated(#ue_fsm_data{access_if = swm} = Data) ->
         Data;
 sta_access_authenticated(Data) ->
         Data#ue_fsm_data{access_sess_active = true}.
 
-%% The access is authenticated and authorized.
+%% The access is authenticated and authorized: the login succeeded.
+login_succeeded(Data) ->
+        add_access_session(Data#ue_fsm_data{dereg_due = false}).
+
+%% A login is in progress from its EAP challenge to its result.
+login_in_progress(#ue_fsm_data{access_auth_tuple = Tuple}) ->
+        Tuple =/= undefined.
+
+%% The login failed or was abandoned: go on with the sessions that are still
+%% active. If the last one ended meanwhile, deregister now.
+login_failed(Data, Actions) ->
+        Data1 = Data#ue_fsm_data{access_auth_tuple = undefined,
+                                  access_auth_identity = undefined,
+                                  access_auth_keying_material = #{}},
+        case {any_sess_active(Data1), Data1#ue_fsm_data.dereg_due} of
+        {true, _} ->
+                {next_state, state_authenticated, Data1, Actions};
+        {false, true} ->
+                lager:info("ue_fsm imsi=~p login not successful and no session left, deregistering~n",
+                           [Data1#ue_fsm_data.imsi]),
+                case aaa_diameter_swx:server_assignment_request(Data1#ue_fsm_data.imsi,
+                                                                ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
+                                                                Data1#ue_fsm_data.apn, []) of
+                ok ->   {next_state, state_authenticated_wait_swx_saa,
+                         Data1#ue_fsm_data{dereg_due = false}, Actions};
+                {error, Err} ->
+                        lager:error("ue_fsm imsi=~p SAR USER_DEREGISTRATION not sent: ~p~n",
+                                    [Data1#ue_fsm_data.imsi, Err]),
+                        {next_state, state_new, Data1, Actions}
+                end;
+        {false, false} ->
+                {next_state, state_new, Data1, Actions}
+        end.
+
+%% A session ended during a login. If it was the last one, the deregistration
+%% waits for the result of the login: the HSS would remove this AAA from the
+%% user and reject the SAR REGISTRATION of the login.
+session_ended_during_login(Data) ->
+        Data#ue_fsm_data{dereg_due = not any_sess_active(Data)}.
+
 add_access_session(#ue_fsm_data{access_if = swm, access_session_id = undefined} = Data) ->
         Data;
 add_access_session(#ue_fsm_data{access_if = swm, access_session_id = SessionId,
@@ -368,6 +412,9 @@ tx_access_session_termination_answer(#ue_fsm_data{str_pending = {swm, SessionId}
         aaa_diameter_swm:tx_session_termination_answer(Imsi, SessionId, DiaRC);
 tx_access_session_termination_answer(#ue_fsm_data{str_pending = {sta, _SessionId}, imsi = Imsi}, DiaRC) ->
         aaa_diameter_sta:tx_session_termination_answer(Imsi, DiaRC);
+tx_access_session_termination_answer(#ue_fsm_data{str_pending = undefined, imsi = Imsi}, DiaRC) ->
+        lager:info("ue_fsm imsi=~p deregistration after a login that did not succeed, result=~p~n", [Imsi, DiaRC]),
+        ok;
 tx_access_session_termination_answer(Data, DiaRC) ->
         lager:error("No access termination answer sender for str_pending=~p dia_rc=~p~n",
                     [Data#ue_fsm_data.str_pending, DiaRC]),
@@ -730,7 +777,7 @@ handle_eap_aka_challenge_response({_Pid, _Tag} = From, AccessIf, AccessType, Gat
 		log_eap_keying_material_available(Data, Validation),
 		KeyingMaterial = #{eap_msk => maps:get(msk, Validation),
 		                   eap_emsk => maps:get(emsk, Validation)},
-		Data0 = Data#ue_fsm_data{nai = NAI,
+		Data1 = Data#ue_fsm_data{nai = NAI,
 		                          apn = Apn,
 		                          access_if = AccessIf,
 		                          access_type = AccessType,
@@ -739,33 +786,31 @@ handle_eap_aka_challenge_response({_Pid, _Tag} = From, AccessIf, AccessType, Gat
 		                          access_auth_tuple = undefined,
 		                          access_auth_identity = undefined,
 		                          access_auth_keying_material = KeyingMaterial},
-		Data1 = sta_access_authenticated(Data0),
 		case AccessIf of
 		swm ->
 			case aaa_diameter_swx:server_assignment_request(Data1#ue_fsm_data.imsi, 1,
 			                                                Data1#ue_fsm_data.apn, []) of
 			ok -> {next_state, state_wait_swx_saa, Data1, [{reply,From,ok}]};
-			{error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
+			{error, Err} -> login_failed(Data1, [{reply,From,{error, Err}}])
 			end;
 		_ ->
 			tx_access_auth_response(Data1, {ok, KeyingMaterial}),
 			case aaa_diameter_swx:server_assignment_request(Data1#ue_fsm_data.imsi, 1,
 			                                                Data1#ue_fsm_data.apn, []) of
 			ok -> {next_state, state_wait_swx_saa, Data1, [{reply,From,ok}]};
-			{error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
+			{error, Err} -> login_failed(Data1, [{reply,From,{error, Err}}])
 			end
 		end;
 	false ->
 		tx_access_auth_response(Data, {error, 5003}),
-		{keep_state, Data#ue_fsm_data{access_auth_tuple = undefined,
-		                               access_auth_identity = undefined}, [{reply,From,ok}]}
+		login_failed(Data, [{reply,From,ok}])
 	end;
 handle_eap_aka_challenge_response(From, _AccessIf, _AccessType, _GatewayHost,
 	                           _SessionId, _NAI, _Apn, _EAP, Data) ->
 	lager:info("eap_aka_prime: challenge response validation imsi=~p res_match=false mac_match=false final_decision=rejected failure_reason=missing_auth_tuple~n",
 	           [Data#ue_fsm_data.imsi]),
 	tx_access_auth_response(Data, {error, 5003}),
-	{keep_state, Data, [{reply,From,ok}]}.
+	login_failed(Data, [{reply,From,ok}]).
 
 %% ------------------------------------------------------------------
 %% gen_statem Function Definitions
@@ -787,8 +832,16 @@ terminate(Reason, State, Data) ->
 %% state_new:
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
+%% With sessions still active (or a deregistration due) a login is in progress.
 state_new(enter, _OldState, Data) ->
-        {keep_state, Data};
+        case any_sess_active(Data) orelse Data#ue_fsm_data.dereg_due of
+        true -> {keep_state, Data, {state_timeout, ?TIMEOUT_VAL_LOGIN_ABANDONED, login_abandoned}};
+        false -> {keep_state, Data}
+        end;
+
+state_new(state_timeout, login_abandoned, Data) ->
+        lager:info("ue_fsm state_new imsi=~p login abandoned~n", [Data#ue_fsm_data.imsi]),
+        login_failed(Data, []);
 
 state_new({call, From}, {rx_access_auth_request, AccessIf, AccessType, GatewayHost,
 	                         SessionId, NAI, Apn, PdpTypeNr, EAP, _ExtraAVPs}, Data) ->
@@ -819,13 +872,13 @@ state_new({call, From}, {rx_access_auth_request, AccessIf, AccessType, GatewayHo
 	                                                              PdpTypeNr, SipAuthorization,
 	                                                              swx_auth_context(AccessIf)) of
 	                ok -> {next_state, state_wait_swx_maa, Data1, [{reply,From,ok}]};
-	                {error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
+	                {error, Err} -> login_failed(Data1, [{reply,From,{error, Err}}])
 	                end;
 	        {error, no_auth_tuple} ->
 	                lager:error("ue_fsm state_new: EAP-AKA Synchronization-Failure imsi=~p without a "
 	                            "previous challenge, cannot build RAND+AUTS for SWx re-synchronisation~n",
 	                            [Data#ue_fsm_data.imsi]),
-	                {keep_state, Data1, [{reply,From,{error, 5003}}]} %% DIAMETER_AUTHORIZATION_REJECTED
+                login_failed(Data1, [{reply,From,{error, 5003}}]) %% DIAMETER_AUTHORIZATION_REJECTED
 	        end
 	        end;
 
@@ -835,7 +888,7 @@ state_new({call, From}, {rx_access_auth_complete, AccessIf, Apn, _Result}, Data)
         Data1 = Data#ue_fsm_data{access_if = AccessIf, apn = Apn},
         case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi, 1, Apn, []) of
         ok -> {next_state, state_wait_swx_saa, Data1, [{reply,From,ok}]};
-        {error, Err} -> {keep_state, Data1, [{reply,From,{error, Err}}]}
+        {error, Err} -> login_failed(Data1, [{reply,From,{error, Err}}])
         end;
 
 state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _VNIOpt, _Mip6FeatureVectorOpt, _Pgw}, #ue_fsm_data{access_if = undefined} = Data) ->
@@ -862,7 +915,7 @@ state_new({call, From}, {rx_s6b_str, SessionId}, Data) ->
         {Session, Rest} ->
                 lager:info("ue_fsm state_new event=rx_s6b_str SessionId=~p apn=~p: S6b session released, ~p~n",
                            [SessionId, maps:get(apn, Session), Data]),
-                {keep_state, Data#ue_fsm_data{s6b_sessions = Rest},
+                {keep_state, session_ended_during_login(Data#ue_fsm_data{s6b_sessions = Rest}),
                  [{reply,From,{ok, #epdg_dia_rc{result_code = 2001}}}]};
         error ->
                 lager:info("ue_fsm state_new event=rx_s6b_str SessionId=~p without active S6b session, ~p~n",
@@ -871,15 +924,13 @@ state_new({call, From}, {rx_s6b_str, SessionId}, Data) ->
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]}
         end;
 
-%% SWm sessions can still exist here while a new login is in progress. No SAR
-%% USER_DEREGISTRATION, also not for the last session: the HSS would remove this
-%% AAA from the user and reject the SAR REGISTRATION of the login.
+%% SWm sessions can still exist here while a new login is in progress.
 state_new({call, From}, {rx_access_session_termination, swm, SessionId}, Data) ->
         case take_access_session(swm, SessionId, Data) of
         {ok, Data1} ->
                 lager:info("ue_fsm state_new event=rx_access_session_termination access_if=swm session_id=~p: "
                            "SWm session released~n", [SessionId]),
-                {keep_state, Data1, [{reply,From,{ok, 2001}}]};
+                {keep_state, session_ended_during_login(Data1), [{reply,From,{ok, 2001}}]};
         error ->
                 lager:info("ue_fsm state_new event=rx_access_session_termination access_if=swm session_id=~p "
                            "without active SWm session, ~p~n", [SessionId, Data]),
@@ -941,10 +992,13 @@ state_wait_swx_maa({call, From}, {rx_swx_maa, Result}, Data) ->
                 case aaa_diameter_swx:server_assignment_request(Data1#ue_fsm_data.imsi, 1,
                                                                 Data1#ue_fsm_data.apn, []) of
                 ok -> {next_state, state_wait_swx_saa, Data1, [{reply,From,ok}]};
-                {error, Err} -> {next_state, state_new, Data1, [{reply,From,{error, Err}}]}
+                {error, Err} -> login_failed(Data1, [{reply,From,{error, Err}}])
                 end;
         false ->
-                {next_state, state_new, Data1, [{reply,From,ok}]}
+                case login_in_progress(Data1) of
+                true -> {next_state, state_new, Data1, [{reply,From,ok}]};
+                false -> login_failed(Data1, [{reply,From,ok}])
+                end
         end;
 
 state_wait_swx_maa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt, _Pgw}, Data) ->
@@ -977,26 +1031,24 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                 DiaRC = dia_rc_from_swx_error(SwxDiaRC),
                 log_swx_rejection(Data, "SAR REGISTRATION", SwxDiaRC, DiaRC),
                 tx_access_login_rejected(Data, {error, DiaRC}),
-                Data1 = Data#ue_fsm_data{access_auth_keying_material = #{}},
-                {next_state, state_new, Data1, [{reply,From,ok}]};
+                login_failed(Data, [{reply,From,ok}]);
         {ok, _SAType, ResInfo} ->
                 case {Data#ue_fsm_data.access_if, maps:is_key(eap_msk, Data#ue_fsm_data.access_auth_keying_material)} of
                 {swm, true} ->
                         case swm_success_with_authz(Data, ResInfo) of
                         {ok, AuthzResult} ->
                                 tx_access_auth_response(Data, {ok, AuthzResult}),
-                                Data0 = add_access_session(Data),
+                                Data0 = login_succeeded(Data),
                                 Data1 = Data0#ue_fsm_data{s6b_authz = ResInfo,
                                                           access_auth_keying_material = #{}},
                                 {next_state, state_authenticated, Data1, [{reply,From,ok}]};
                         {error, DiaRC} ->
                                 tx_access_auth_response(Data, {error, DiaRC}),
-                                Data1 = Data#ue_fsm_data{access_auth_keying_material = #{}},
-                                {next_state, state_new, Data1, [{reply,From,ok}]}
+                                login_failed(Data, [{reply,From,ok}])
                         end;
                 _ ->
                         tx_access_auth_complete_response(Data, {ok, ResInfo}),
-                        Data0 = add_access_session(Data),
+                        Data0 = login_succeeded(Data),
                         Data1 = Data0#ue_fsm_data{s6b_authz = ResInfo},
                         {next_state, state_authenticated, Data1, [{reply,From,ok}]}
                 end
@@ -1136,7 +1188,12 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
         lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_saa SAType=~p ResulCode=~p, ~p~n", [SAType, DiaRC, Data]),
         case SAType of
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE' ->
-                {next_state, state_authenticated, handle_pgw_update_saa(Result, Data), [{reply,From,ok}]};
+                %% back to state_new if the S6b AAR came during a login
+                NextState = case login_in_progress(Data) of
+                            true -> state_new;
+                            false -> state_authenticated
+                            end,
+                {next_state, NextState, handle_pgw_update_saa(Result, Data), [{reply,From,ok}]};
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION' ->
                 case Data#ue_fsm_data.s6b_resp_pid of
                 undefined -> %% SWm or STa initiated
@@ -2271,6 +2328,16 @@ swm_str_during_new_login_test() ->
                 {keep_state, Data1, [{reply, From, {ok, 2001}}]} =
                         state_new({call, From}, {rx_access_session_termination, swm, "epdg;1"}, Data),
                 ?assertEqual(#{}, Data1#ue_fsm_data.swm_sessions),
+                ?assertEqual(true, Data1#ue_fsm_data.dereg_due),
+                ?assertEqual(no_swx_call, expect_swx_call()),
+                %% another session is still active
+                {keep_state, Data2, _} =
+                        state_new({call, From}, {rx_access_session_termination, swm, "epdg;1"},
+                                  authenticated_data()),
+                ?assertEqual(false, Data2#ue_fsm_data.dereg_due),
+                %% the S6b session goes last
+                {keep_state, Data3, _} = state_new({call, From}, {rx_s6b_str, "s6b;1"}, Data2),
+                ?assertEqual(true, Data3#ue_fsm_data.dereg_due),
                 ?assertEqual(no_swx_call, expect_swx_call())
         end).
 
@@ -2297,7 +2364,7 @@ failed_swm_login_keeps_other_session_and_adds_none_test() ->
                 From = {self(), make_ref()},
                 Data = swm_login_data(),
                 [begin
-                        {next_state, state_new, Data1, _} =
+                        {next_state, state_authenticated, Data1, _} =
                                 state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data),
                         ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions),
                         ?assertMatch({dea_auth_resp, _, {error, _}}, expect_swm_call())
@@ -2409,5 +2476,141 @@ reauth_answers_during_login_are_acknowledged_test() ->
         Data1 = #ue_fsm_data{imsi = "311435300070580"},
         ?assertEqual({keep_state, Data1, [{reply, From, {error, no_access_session}}]},
                      state_new({call, From}, {rx_access_auth_request_cmd, swm}, Data1)).
+
+%% Deregistration when the last session ends during a login. Runs the real FSM:
+%% one active SWm session, then a new login up to its EAP challenge.
+login_fsm_test_() ->
+        {foreach, fun() -> ok end, fun(_) -> ok end,
+         [fun last_str_then_login_succeeds/0,
+          fun last_str_then_challenge_rejected/0,
+          fun last_str_then_login_abandoned/0,
+          fun last_str_then_second_maa_fails/0,
+          fun pgw_update_during_login_then_last_str/0,
+          fun failed_login_keeps_live_session/0]}.
+
+with_login_fsm(Fun) ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                {ok, Pid} = gen_statem:start(?MODULE, "311435300070580", []),
+                try
+                        Session = swm_data(#{<<"epdg;1">> => swm_session("ims")}),
+                        sys:replace_state(Pid, fun(_) -> {state_authenticated, Session} end),
+                        ok = login_challenge(Pid),
+                        {state_new, _} = sys:get_state(Pid),
+                        Fun(Pid)
+                after
+                        exit(Pid, kill)
+                end
+        end) end).
+
+login_challenge(Pid) ->
+        ok = gen_statem:call(Pid, access_auth_request_event()),
+        {mar, _} = expect_swx_call(),
+        ok = ev_rx_swx_maa(Pid, {ok, [auth_tuple()]}),
+        {dea_auth_resp, _, {ok, _}} = expect_swm_call(),
+        ok.
+
+challenge_response(Pid) ->
+        gen_statem:call(Pid, {rx_access_auth_request, swm, s2b, "epdg.localdomain", "epdg;2",
+                              "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "internet",
+                              1, #{authorization => eap_aka_challenge_response_payload()}, []}).
+
+last_str(Pid) ->
+        ?assertEqual({ok, 2001}, ev_rx_access_session_termination(Pid, swm, "epdg;1")),
+        ?assertEqual(no_swx_call, expect_swx_call()).
+
+expect_one_dereg(Pid) ->
+        ?assertMatch({sar, {"311435300070580", 5, _, [], #{}}}, expect_swx_call()),
+        ?assertEqual(no_swx_call, expect_swx_call()),
+        ok = ev_rx_swx_saa(Pid, {ok, 5, #{}}),
+        {state_new, Data} = sys:get_state(Pid),
+        ?assertEqual(false, Data#ue_fsm_data.dereg_due),
+        ?assertEqual(no_swm_call, expect_swm_call()), %% nobody waits for an answer
+        %% a new login works
+        ok = login_challenge(Pid).
+
+last_str_then_login_succeeds() ->
+        with_login_fsm(fun(Pid) ->
+                last_str(Pid),
+                %% the challenge was answered correctly: waiting for the SAA
+                sys:replace_state(Pid, fun({_, D}) ->
+                        {state_wait_swx_saa, D#ue_fsm_data{access_session_id = "epdg;2", access_auth_tuple = undefined,
+                                                            access_auth_keying_material = #{eap_msk => <<1:512>>}}}
+                end),
+                ok = ev_rx_swx_saa(Pid, {ok, 1, #{non_3gpp_user_data => non_3gpp_user_data()}}),
+                {state_authenticated, Data} = sys:get_state(Pid),
+                ?assertEqual([<<"epdg;2">>], maps:keys(Data#ue_fsm_data.swm_sessions)),
+                ?assertEqual(false, Data#ue_fsm_data.dereg_due),
+                ?assertMatch({dea_auth_resp, _, {ok, _}}, expect_swm_call()),
+                ?assertEqual(no_swx_call, expect_swx_call()),
+                %% and its own STR deregisters
+                ok = ev_rx_access_session_termination(Pid, swm, "epdg;2"),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call())
+        end).
+
+last_str_then_challenge_rejected() ->
+        with_login_fsm(fun(Pid) ->
+                last_str(Pid),
+                ok = challenge_response(Pid),
+                ?assertMatch({dea_auth_resp, _, {error, 5003}}, expect_swm_call()),
+                expect_one_dereg(Pid)
+        end).
+
+last_str_then_login_abandoned() ->
+        with_login_fsm(fun(Pid) ->
+                last_str(Pid),
+                {state_new, Data} = sys:get_state(Pid),
+                ?assertMatch({keep_state, _, {state_timeout, ?TIMEOUT_VAL_LOGIN_ABANDONED, login_abandoned}},
+                             state_new(enter, state_wait_swx_maa, Data)),
+                ?assertMatch({next_state, state_authenticated_wait_swx_saa, #ue_fsm_data{dereg_due = false}, []},
+                             state_new(state_timeout, login_abandoned, Data)),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call())
+        end).
+
+last_str_then_second_maa_fails() ->
+        with_login_fsm(fun(Pid) ->
+                last_str(Pid),
+                ok = gen_statem:call(Pid, access_auth_request_event()),
+                {mar, _} = expect_swx_call(),
+                ok = ev_rx_swx_maa(Pid, {error, #epdg_dia_rc{result_code = 5012}}),
+                ?assertMatch({dea_auth_resp, _, {error, _}}, expect_swm_call()),
+                expect_one_dereg(Pid)
+        end).
+
+%% An S6b AAR during the login must not make the login forgotten.
+pgw_update_during_login_then_last_str() ->
+        with_login_fsm(fun(Pid) ->
+                ok = gen_statem:call(Pid, {rx_s6b_aar, "s6b;1", "311435300070580", "ims", pgw_agent_info(),
+                                           [], [], undefined}),
+                ?assertMatch({sar, {_, 13, _, _, _}}, expect_swx_call()),
+                ok = ev_rx_swx_saa(Pid, {ok, 13, #{}}),
+                #epdg_dia_rc{result_code = 2001} = expect_s6b_aaa(),
+                {state_new, _} = sys:get_state(Pid),
+                {ok, _} = ev_rx_s6b_str(Pid, "s6b;1"),
+                last_str(Pid)
+        end).
+
+failed_login_keeps_live_session() ->
+        with_login_fsm(fun(Pid) ->
+                ok = challenge_response(Pid),
+                ?assertMatch({dea_auth_resp, _, {error, 5003}}, expect_swm_call()),
+                {state_authenticated, Data} = sys:get_state(Pid),
+                ?assertEqual([<<"epdg;1">>], maps:keys(Data#ue_fsm_data.swm_sessions)),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
+
+no_login_timer_without_session_test() ->
+        Data = #ue_fsm_data{imsi = "311435300070580"},
+        ?assertEqual({keep_state, Data}, state_new(enter, state_wait_swx_maa, Data)).
+
+failed_sta_login_leaves_no_session_test() ->
+        From = {self(), make_ref()},
+        with_fake_server(aaa_diameter_sta, sta_call, fun() ->
+                Data = #ue_fsm_data{imsi = "311435300070580", access_if = sta, apn = "internet"},
+                {next_state, state_new, Data1, _} =
+                        state_wait_swx_saa({call, From},
+                                           {rx_swx_saa, {error, 1, #epdg_dia_rc{result_code = 5012}}}, Data),
+                ?assertEqual(false, any_sess_active(Data1)),
+                receive {sta_call, _} -> ok after 1000 -> ?assert(false) end
+        end).
 
 -endif.
