@@ -227,11 +227,11 @@ handle_cast({asa, Imsi}, State) ->
 	{noreply, State};
 
 handle_cast(Info, S) ->
-	error_logger:error_report(["unknown handle_cast", {module, ?MODULE}, {info, Info}, {state, S}]),
+	error_logger:error_report(["unknown handle_cast", {module, ?MODULE}, {info, aaa_log:safe(Info)}, {state, S}]),
 	{noreply, S}.
 
 handle_info(Info, S) ->
-	error_logger:error_report(["unknown handle_info", {module, ?MODULE}, {info, Info}, {state, S}]),
+	error_logger:error_report(["unknown handle_info", {module, ?MODULE}, {info, aaa_log:safe(Info)}, {state, S}]),
 	{noreply, S}.
 
 %% handle_call: Tx side
@@ -279,14 +279,14 @@ handle_call({cancel_pending, Imsi, Kind, Pid}, _From, State) ->
 	{reply, ok, State};
 
 handle_call(Request, From, S) ->
-	error_logger:error_report(["unknown handle_call", {module, ?MODULE}, {request, Request}, {from, From}, {state, S}]),
+	error_logger:error_report(["unknown handle_call", {module, ?MODULE}, {request, aaa_log:safe(Request)}, {from, From}, {state, S}]),
 	{noreply, S}.
 
 code_change(_OldVsn, State, _Extra) ->
 	{ok, State}.
 
 terminate(Reason, _S) ->
-	lager:info("terminating ~p with reason ~p~n", [?MODULE, Reason]),
+	lager:info("terminating ~p with reason ~p~n", [?MODULE, aaa_log:safe(Reason)]),
 	diameter:stop_service(?SVC_NAME),
 	ok.
 

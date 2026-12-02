@@ -43,7 +43,7 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, '
 			'Origin-Realm' = OR,
 			'Destination-Realm' = DR,
 			'Destination-Host' = DH},
-	lager:debug("SWm prepare RAR: ~p~n", [Msg]),
+	lager:debug("SWm prepare RAR: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg};
 prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, 'ASR') ->
 	#diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
@@ -51,19 +51,19 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, '
 			'Origin-Realm' = OR,
 			'Destination-Realm' = DR,
 			'Destination-Host' = DH},
-	lager:debug("SWm prepare ASR: ~p~n", [Msg]),
+	lager:debug("SWm prepare ASR: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg}.
 
 prepare_retransmit(Packet, SvcName, Peer) ->
 	prepare_request(Packet, SvcName, Peer).
 
 handle_error(Reason, Request, _SvcName, _Peer) ->
-	lager:error("SWm request error ~p for ~p~n", [Reason, Request]),
+	lager:error("SWm request error ~p for ~p~n", [aaa_log:safe(Reason), aaa_log:safe(Request)]),
 	{answer_message, ?DIAMETER_UNABLE_TO_COMPLY}.
 
 handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps})
 		when is_record(Req, 'DER'), Errors =/= [] ->
-	lager:error("SWm malformed DER from ~p errors ~p: ~p~n", [Caps, Errors, Req]),
+	lager:error("SWm malformed DER from ~p errors ~p: ~p~n", [Caps, aaa_log:safe(Errors), aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	#'DER'{'Session-Id' = SessionId,
 	       'Auth-Application-Id' = AuthAppId,
@@ -71,11 +71,11 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
 	       'User-Name' = UserNameOpt} = Req,
 	NAI = user_name(UserNameOpt),
 	Resp = dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, {error, malformed_der_result(Errors)}),
-	lager:info("SWm DEA error Tx to ~p: ~p~n", [Caps, redact_dea_for_log(Resp)]),
+	lager:info("SWm DEA error Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
 handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'DER') ->
-	lager:info("SWm DER Rx from ~p: ~p~n", [Caps, Req]),
+	lager:info("SWm DER Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	%% The ePDG is the Origin-Host of the request: the peer may be a DRA.
 	#'DER'{'Session-Id' = SessionId,
@@ -116,11 +116,11 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 			end
 		end
 	end,
-	lager:info("SWm DEA Tx to ~p: ~p~n", [Caps, redact_dea_for_log(Resp)]),
+	lager:info("SWm DEA Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
 handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'AAR') ->
-	lager:info("SWm AAR Rx from ~p: ~p~n", [Caps, Req]),
+	lager:info("SWm AAR Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	#'AAR'{'Session-Id' = SessionId,
 	       'Auth-Application-Id' = AuthAppId,
@@ -144,11 +144,11 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 		      'Origin-Host' = OH,
 		      'Origin-Realm' = OR,
 		      'User-Name' = [NAI]},
-	lager:info("SWm AAA Tx to ~p: ~p~n", [Caps, Resp]),
+	lager:info("SWm AAA Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
 handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'STR') ->
-	lager:info("SWm STR Rx from ~p: ~p~n", [Caps, Req]),
+	lager:info("SWm STR Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
 	#'STR'{'Session-Id' = SessionId,
 	       'Termination-Cause' = Cause,
@@ -168,20 +168,20 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
 		      'Result-Code' = result_code(Result),
 		      'Origin-Host' = OH,
 		      'Origin-Realm' = OR},
-	lager:info("SWm STA Tx to ~p: ~p~n", [Caps, Resp]),
+	lager:info("SWm STA Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
 	{reply, Resp};
 
 handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, Peer)
 		when is_record(Req, 'AAR'); is_record(Req, 'STR') ->
-	lager:error("SWm malformed request from ~p errors ~p: ~p~n", [Peer, Errors, Req]),
+	lager:error("SWm malformed request from ~p errors ~p: ~p~n", [Peer, aaa_log:safe(Errors), aaa_log:safe(Req)]),
 	{answer_message, ?DIAMETER_UNABLE_TO_COMPLY};
 
 handle_request(Packet, _SvcName, Peer) ->
-	lager:error("SWm unexpected request from ~p: ~p~n", [Peer, Packet]),
+	lager:error("SWm unexpected request from ~p: ~p~n", [Peer, aaa_log:safe(Packet)]),
 	{answer_message, ?DIAMETER_UNABLE_TO_COMPLY}.
 
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'RAA') ->
-	lager:info("SWm RAA Rx ~p: ~p errors ~p~n", [Peer, Msg, Errors]),
+	lager:info("SWm RAA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
 	#'RAR'{'User-Name' = [NAI]} = Request,
 	Imsi = imsi_from_nai(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
@@ -194,7 +194,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
 	{ok, Msg};
 
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'ASA') ->
-	lager:info("SWm ASA Rx ~p: ~p errors ~p~n", [Peer, Msg, Errors]),
+	lager:info("SWm ASA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
 	#'ASR'{'User-Name' = [NAI]} = Request,
 	Imsi = imsi_from_nai(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
@@ -206,7 +206,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
 	{ok, Msg};
 
 handle_answer(#diameter_packet{msg = Msg}, _Request, _SvcName, Peer) ->
-	lager:notice("SWm unexpected answer from ~p: ~p~n", [Peer, Msg]),
+	lager:notice("SWm unexpected answer from ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
 	{ok, Msg}.
 
 get_or_start_fsm(Imsi) ->
@@ -353,12 +353,6 @@ log_eap_master_session_key(NAI, MSK) ->
 	lager:info("SWm DEA success includes EAP keying material imsi=~p "
 		   "eap_payload=eap_success msk_len=~p key_avp='EAP-Master-Session-Key'~n",
 		   [imsi_from_nai(NAI), byte_size(MSK)]).
-
-redact_dea_for_log(#'DEA'{'EAP-Master-Session-Key' = MSK} = DEA)
-		when is_binary(MSK) ->
-	DEA#'DEA'{'EAP-Master-Session-Key' = {redacted, byte_size(MSK)}};
-redact_dea_for_log(DEA) ->
-	DEA.
 
 encode_result_payload({eap_context, Result, EapId, Identity}) ->
 	encode_result_payload(Result, EapId, Identity);
@@ -705,7 +699,7 @@ redact_dea_for_log_hides_eap_master_session_key_test() ->
 	MSK = <<1:512>>,
 	DEA = #'DEA'{'EAP-Master-Session-Key' = MSK},
 	?assertEqual({redacted, 64},
-		     (redact_dea_for_log(DEA))#'DEA'.'EAP-Master-Session-Key').
+		     (aaa_log:safe(DEA))#'DEA'.'EAP-Master-Session-Key').
 
 swm_eap_identity_uses_response_identity_for_key_derivation_test() ->
 	EapIdentity = <<"0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org">>,

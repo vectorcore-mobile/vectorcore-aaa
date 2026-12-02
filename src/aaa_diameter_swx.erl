@@ -192,13 +192,13 @@ handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, Authorization
                  'SIP-Number-Auth-Items' = NumAuthItems,
                  'RAT-Type' = RAT
                 },
-    lager:debug("Swx Tx MAR: ~p~n", [MAR]),
+    lager:debug("Swx Tx MAR: ~p~n", [aaa_log:safe(MAR)]),
     Ret = diameter_call(MAR, Pid, State),
     case Ret of
         ok ->
             {reply, ok, State};
         {error, Err} ->
-            lager:error("Error: ~w~n", [Err]),
+            lager:error("Error: ~w~n", [aaa_log:safe(Err)]),
             {reply, {error, Err}, State}
     end;
 
@@ -211,7 +211,7 @@ handle_call({sar, {IMSI, Type, APN, AgentInfoOpt, Extra}}, {Pid, _Tag} = _From, 
         ok ->
             {reply, ok, State};
         {error, Err} ->
-            lager:error("Error: ~w~n", [Err]),
+            lager:error("Error: ~w~n", [aaa_log:safe(Err)]),
             {reply, {error, Err}, State}
     end.
 

@@ -91,7 +91,7 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
                'Origin-Realm' = OR,
                'Destination-Host' = [DH],
                'Destination-Realm' = DR},
-    lager:debug("SWx prepare_request: ~p~n", [Msg]),
+    lager:debug("SWx prepare_request: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg}.
 
 %% prepare_retransmit/3
@@ -106,7 +106,7 @@ prepare_retransmit(Packet, SvcName, Peer, ExtraPars) ->
 
 %% 3GPP TS 29.273 8.2.2.2 HSS Initiated Update of User Profile Procedure
 handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'PPR') ->
-    lager:info("SWx Rx PPR from ~p: ~p~n", [Caps, Req]),
+    lager:info("SWx Rx PPR from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
     #diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
     #'PPR'{'Session-Id' = SessionId,
            'Vendor-Specific-Application-Id' = VendorAppId,
@@ -131,12 +131,12 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
                   'Auth-Session-State' = AuthSessState,
                   'Origin-Host' = OH,
                   'Origin-Realm' = OR},
-    lager:info("SWx Tx to ~p: ~p~n", [Caps, Resp]),
+    lager:info("SWx Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
     {reply, Resp};
 
 %% 3GPP TS 29.273 8.2.2.4 Network Initiated De-Registration by HSS Procedure
 handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'RTR') ->
-    lager:info("SWx Rx RTR from ~p: ~p~n", [Caps, Req]),
+    lager:info("SWx Rx RTR from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
     #diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
     #'RTR'{'Session-Id' = SessionId,
            'Vendor-Specific-Application-Id' = VendorAppId,
@@ -181,16 +181,16 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
                   'Auth-Session-State' = AuthSessState,
                   'Origin-Host' = OH,
                   'Origin-Realm' = OR},
-    lager:info("SWx Tx to ~p: ~p~n", [Caps, Resp]),
+    lager:info("SWx Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
     {reply, Resp};
 
 handle_request(Msg, _SvcName, Peer) ->
-    lager:error("SWx Rx unexpected msg from ~p: ~p~n", [Peer, Msg]),
+    lager:error("SWx Rx unexpected msg from ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
     erlang:error({unexpected, ?MODULE, ?LINE}).
 
 %% handle_answer/4
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'MAA')  ->
-    lager:info("SWx Rx MAA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
+    lager:info("SWx Rx MAA ~p: ~p/ Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     #'MAA'{'Result-Code' = ResultCodeOpt,
            'Experimental-Result' = ExperimentalResultOpt,
            'User-Name' = UserName,
@@ -209,7 +209,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, 
     {ok, Msg};
 
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'SAA')  ->
-    lager:info("SWx Rx SAA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
+    lager:info("SWx Rx SAA ~p: ~p/ Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     % Recover fields from originating request:
     #'SAR'{'Server-Assignment-Type' = SAType} = Request,
     % Retrieve fields from answer:
@@ -232,19 +232,19 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
     {ok, Msg}.
 
 handle_answer(#diameter_packet{msg = Msg, errors = []}, _Request, _SvcName, Peer) ->
-    lager:info("SWx Rx ~p: ~p~n", [Peer, Msg]),
+    lager:info("SWx Rx ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
     {ok, Msg};
 
 handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer) ->
-    lager:info("SWx Rx ~p: ~p / Errors ~p ~n", [Peer, Msg, Errors]),
+    lager:info("SWx Rx ~p: ~p / Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     {error, Errors}.
 
 %% handle_error/4
 handle_error(Reason, Request, _SvcName, _Peer) when is_list(Request) ->
-    lager:error("SWx error: ~p~n", [Reason]),
+    lager:error("SWx error: ~p~n", [aaa_log:safe(Reason)]),
     {error, Reason};
 handle_error(Reason, _Request, _SvcName, _Peer) ->
-    lager:error("SWx error: ~p~n", [Reason]),
+    lager:error("SWx error: ~p~n", [aaa_log:safe(Reason)]),
     {error, Reason}.
 %% handle_error/5
 %% Called instead of handle_answer/5 when a MAR/SAR sent with diameter:call
@@ -252,7 +252,7 @@ handle_error(Reason, _Request, _SvcName, _Peer) ->
 %% it is waiting for the answer, so hand it a failure; otherwise it would wait
 %% forever, with every request postponed behind it.
 handle_error(Reason, Request, _SvcName, _Peer, ReqPid) ->
-    lager:error("SWx error: ~p, request ~p, ReqPid: ~p~n", [Reason, request_name(Request), ReqPid]),
+    lager:error("SWx error: ~p, request ~p, ReqPid: ~p~n", [aaa_log:safe(Reason), request_name(Request), ReqPid]),
     notify_fsm_no_answer(request_msg(Request), ReqPid),
     {error, Reason}.
 
@@ -310,8 +310,6 @@ dia_sip2epdg_auth_tuple(#'SIP-Auth-Data-Item'{'SIP-Authenticate' = [Authenticate
                                               'SIP-Authorization' = [Authorization],
                                               'Confidentiality-Key' = [CKey],
                                               'Integrity-Key' = [IKey]}) ->
-    lager:info("dia_sip2gsup: auth ~p authz ~p ~n", [Authenticate, Authorization]),
-    lager:info("  rand ~p autn ~p ~n", [lists:sublist(Authenticate, 1, 16), lists:sublist(Authenticate, 17, 16)]),
     #epdg_auth_tuple{
         rand = list_to_binary(lists:sublist(Authenticate, 1, 16)),
         autn = list_to_binary(lists:sublist(Authenticate, 17, 16)),
