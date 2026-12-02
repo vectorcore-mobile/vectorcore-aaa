@@ -141,7 +141,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
     end,
     DiaRC = case acceptable_request_errors(Errors) of
     true ->
-        Imsi = normalize_imsi(conv:nai_to_imsi(NAI)),
+        Imsi = conv:imsi(NAI),
         case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
         Pid when is_pid(Pid) ->
             case aaa_ue_fsm:ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt,
@@ -184,7 +184,7 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
            'Auth-Application-Id' = _AuthAppId,
            'Termination-Cause' = _TermCause,
            'User-Name' = [UserName]} = Req,
-    Imsi = normalize_imsi(conv:nai_to_imsi(UserName)),
+    Imsi = conv:imsi(UserName),
     PidRes = aaa_ue_fsm:get_pid_by_imsi(Imsi),
     case {acceptable_request_errors(Errors), PidRes} of
     {true, PidRes} when is_pid(PidRes) ->
@@ -229,7 +229,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
     lager:info("S6b Rx RAA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
     % Obtain Imsi from originating Request:
     #'RAR'{'User-Name' = [NAI]} = Request,
-    Imsi = conv:nai_to_imsi(NAI),
+    Imsi = conv:imsi(NAI),
     PidRes = aaa_ue_fsm:get_pid_by_imsi(Imsi),
     #'RAA'{'Result-Code' = ResultCode} = Msg,
     DiaRC = #epdg_dia_rc{result_code = ResultCode},
@@ -245,7 +245,7 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, P
     lager:info("S6b Rx ASA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
     % Obtain Imsi from originating Request:
     #'ASR'{'User-Name' = [NAI], 'Session-Id' = SessionId} = Request,
-    Imsi = conv:nai_to_imsi(NAI),
+    Imsi = conv:imsi(NAI),
     PidRes = aaa_ue_fsm:get_pid_by_imsi(Imsi),
     #'ASA'{'Result-Code' = ResultCode} = Msg,
     DiaRC = #epdg_dia_rc{result_code = ResultCode},
@@ -378,17 +378,6 @@ apply_s6b_aaa_authz_fields(Resp, Fields) ->
                'AN-Trusted' = maps:get('AN-Trusted', Fields, []),
                'Trace-Info' = maps:get('Trace-Info', Fields, [])}.
 
-normalize_imsi([$0 | Rest]) when length(Rest) =:= 15 ->
-    case lists:all(fun is_digit/1, Rest) of
-    true -> Rest;
-    false -> [$0 | Rest]
-    end;
-normalize_imsi(Imsi) ->
-    Imsi.
-
-is_digit(Char) ->
-    Char >= $0 andalso Char =< $9.
-
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
 
@@ -471,5 +460,33 @@ s6b_aaa_failure_without_aaa_on_record_is_an_aaa_test() ->
                  s6b_aaa_response(<<"s6b;1">>, 16777999, 2, <<"aaa.local">>, <<"local">>,
                                   "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org", "ims",
                                   #epdg_dia_rc{result_code = 5003})).
+
+%% RAA and ASA of a PGW that uses the login name reach the UE FSM.
+answers_with_login_name_reach_the_fsm_test() ->
+    Imsi = "311435300070594",
+    Test = self(),
+    Fsm = spawn(fun Loop() ->
+        receive {'$gen_call', From, Req} ->
+            gen_statem:reply(From, ok),
+            Test ! {fsm_call, Req},
+            Loop()
+        end
+    end),
+    register(aaa_ue_fsm:get_server_name_by_imsi(Imsi), Fsm),
+    Answer = fun(Msg, Req) ->
+        {ok, Msg} = handle_answer(#diameter_packet{msg = Msg, errors = []}, Req, svc, peer),
+        receive {fsm_call, Call} -> Call after 500 -> none end
+    end,
+    try
+        [begin
+            NAI = Digit ++ Imsi ++ "@nai.epc.mnc435.mcc311.3gppnetwork.org",
+            ?assertEqual({rx_s6b_asa, "s6b;1", ok},
+                         Answer(#'ASA'{'Result-Code' = 2001}, #'ASR'{'Session-Id' = "s6b;1", 'User-Name' = [NAI]})),
+            ?assertEqual({rx_s6b_raa, ok},
+                         Answer(#'RAA'{'Result-Code' = 2001}, #'RAR'{'Session-Id' = "s6b;1", 'User-Name' = [NAI]}))
+         end || Digit <- ["", "0", "6"]]
+    after
+        exit(Fsm, kill)
+    end.
 
 -endif.

@@ -427,10 +427,7 @@ add_access_session(Data) ->
 
 %% The permanent identity with the realm of the login name.
 permanent_nai(#ue_fsm_data{imsi = Imsi, nai = NAI}) ->
-        case binary:split(identity_binary(NAI), <<"@">>) of
-        [_User, Realm] -> lists:concat([Imsi, "@", binary_to_list(Realm)]);
-        _ -> Imsi
-        end.
+        conv:permanent_nai(Imsi, NAI).
 
 access_sess_active(#ue_fsm_data{access_sess_active = StaActive, swm_sessions = SwmSessions}) ->
         StaActive orelse map_size(SwmSessions) > 0.

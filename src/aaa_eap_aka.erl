@@ -476,13 +476,8 @@ auth_scheme(aka) ->
 auth_scheme(_) ->
 	<<"EAP-AKA'">>.
 
-normalized_imsi_for_log(Identity0) ->
-	Identity = identity_binary(Identity0),
-	case binary:split(Identity, <<"@">>) of
-	[<<$6, Imsi/binary>>, _Realm] -> Imsi;
-	[Imsi, _Realm] -> Imsi;
-	_ -> Identity
-	end.
+normalized_imsi_for_log(Identity) ->
+	conv:login_imsi(identity_binary(Identity)).
 
 hex(Bin) when is_binary(Bin) ->
 	list_to_binary([io_lib:format("~2.16.0B", [Byte]) || <<Byte>> <= Bin]);

@@ -102,7 +102,7 @@ do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps})
 	       'EAP-Payload' = EapPayload} = Req,
 	Epdg = #{origin_host => EpdgOH, origin_realm => EpdgOR, peer => PeerOH},
 	NAI = user_name(UserNameOpt),
-	Imsi = imsi_from_nai(NAI),
+	Imsi = conv:login_imsi(NAI),
 	Apn = service_selection(Req),
 	EAP = decode_eap_payload(EapPayload),
 	log_eap_payload_identity(SessionId, NAI, Imsi, EAP),
@@ -110,6 +110,11 @@ do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps})
 	case aaa_eap_aka:terminal_failure(maps:get(authorization, EAP, undefined)) of
 	true ->
 		auth_failure(Imsi, SessionId),
+		Resp = dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI,
+				    with_eap_context({error, ?DIAMETER_AUTHORIZATION_REJECTED}, EAP, NAI));
+	false when Imsi =:= undefined ->
+		% e.g. a temporary name: this AAA does not assign any
+		lager:error("SWm login rejected: no IMSI in user_name=~p session_id=~p~n", [NAI, SessionId]),
 		Resp = dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI,
 				    with_eap_context({error, ?DIAMETER_AUTHORIZATION_REJECTED}, EAP, NAI));
 	false ->
@@ -144,7 +149,7 @@ do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps})
 	       'Auth-Request-Type' = AuthReqType,
 	       'User-Name' = UserNameOpt} = Req,
 	NAI = user_name(UserNameOpt),
-	Imsi = imsi_from_nai(NAI),
+	Imsi = conv:imsi(NAI),
 	ResultCode = case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 		Pid when is_pid(Pid) ->
 			case aaa_ue_fsm:ev_rx_access_auth_request_cmd(Pid, swm) of
@@ -171,7 +176,7 @@ do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps})
 	       'Termination-Cause' = Cause,
 	       'User-Name' = UserNameOpt} = Req,
 	NAI = user_name(UserNameOpt),
-	Imsi = imsi_from_nai(NAI),
+	Imsi = conv:imsi(NAI),
 	%% The cause is only logged, nothing depends on it.
 	lager:info("SWm STR imsi=~p session_id=~p termination_cause=~p~n", [Imsi, SessionId, Cause]),
 	Result = case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
@@ -203,7 +208,7 @@ handle_answer(Packet, Request, SvcName, Peer) ->
 do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'RAA') ->
 	lager:info("SWm RAA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
 	#'RAR'{'User-Name' = [NAI], 'Session-Id' = SessionId} = Request,
-	Imsi = imsi_from_nai(NAI),
+	Imsi = conv:imsi(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
 		#'RAA'{'Result-Code' = ResultCode} = Msg,
@@ -216,7 +221,7 @@ do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName
 do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'ASA') ->
 	lager:info("SWm ASA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
 	#'ASR'{'User-Name' = [NAI], 'Session-Id' = SessionId} = Request,
-	Imsi = imsi_from_nai(NAI),
+	Imsi = conv:imsi(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
 		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, swm, SessionId);
@@ -299,7 +304,7 @@ dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, Result) ->
 %% E-bit itself.
 dea_redirect(SessionId, _AuthAppId, _AuthReqType, OH, OR, NAI, AAAServerName) ->
 	lager:error("SWm DEA redirect imsi=~p: another AAA server is registered for the user in the HSS, "
-		    "redirect_host=~p~n", [imsi_from_nai(NAI), AAAServerName]),
+		    "redirect_host=~p~n", [conv:imsi(NAI), AAAServerName]),
 	#'diameter_base_answer-message'{'Session-Id' = [SessionId],
 					'Origin-Host' = OH,
 					'Origin-Realm' = OR,
@@ -372,7 +377,7 @@ log_eap_master_session_key(_NAI, []) ->
 log_eap_master_session_key(NAI, MSK) ->
 	lager:info("SWm DEA success includes EAP keying material imsi=~p "
 		   "eap_payload=eap_success msk_len=~p key_avp='EAP-Master-Session-Key'~n",
-		   [imsi_from_nai(NAI), byte_size(MSK)]).
+		   [conv:imsi(NAI), byte_size(MSK)]).
 
 encode_result_payload({eap_context, Result, EapId, Identity}) ->
 	encode_result_payload(Result, EapId, Identity);
@@ -420,7 +425,7 @@ eap_identity(EAP, NAI) ->
 log_aka_challenge(Identity) ->
 	lager:info("eap_aka: building challenge subscriber_imsi=~p access_if=swm "
 		   "eap_identity=~p identity_for_key_derivation=~p auth_scheme=\"EAP-AKA\"~n",
-		   [normalize_imsi(imsi_from_nai(identity_binary(Identity))),
+		   [conv:login_imsi(identity_binary(Identity)),
 		    identity_binary(Identity), identity_binary(Identity)]).
 
 identity_binary(Identity) when is_binary(Identity) ->
@@ -505,8 +510,8 @@ aka_identity_request(_, _, _, _) ->
 
 swm_response_identity_decision(#{parsed_eap_identity := Identity}, SubscriberImsi)
 		when is_binary(Identity), byte_size(Identity) > 0 ->
-	IdentityImsi = imsi_from_nai(Identity),
-	case {valid_imsi(IdentityImsi), valid_imsi(SubscriberImsi)} of
+	IdentityImsi = conv:login_imsi(Identity),
+	case {IdentityImsi =/= undefined, SubscriberImsi =/= undefined} of
 	{true, true} ->
 		case identity_binary(IdentityImsi) =:= identity_binary(SubscriberImsi) of
 		true -> {skip, parsed_identity_usable};
@@ -522,45 +527,6 @@ swm_response_identity_decision(_, _SubscriberImsi) ->
 
 user_name([NAI | _]) -> NAI;
 user_name([]) -> "".
-
-imsi_from_nai(<<>>) -> <<>>;
-imsi_from_nai(NAI) when is_binary(NAI) ->
-	case binary:split(NAI, <<"@">>) of
-	[Imsi, _Realm] -> normalize_imsi(Imsi);
-	[_] -> normalize_imsi(NAI)
-	end;
-imsi_from_nai("") -> "";
-imsi_from_nai(NAI) ->
-	case string:find(NAI, "@") of
-	nomatch -> normalize_imsi(NAI);
-	_ -> normalize_imsi(conv:nai_to_imsi(NAI))
-	end.
-
-normalize_imsi(<<$0, Rest/binary>>) when byte_size(Rest) =:= 15 ->
-	case is_digit_binary(Rest) of
-	true -> Rest;
-	false -> <<$0, Rest/binary>>
-	end;
-normalize_imsi([$0 | Rest]) when length(Rest) =:= 15 ->
-	case lists:all(fun is_digit/1, Rest) of
-	true -> Rest;
-	false -> [$0 | Rest]
-	end;
-normalize_imsi(Imsi) ->
-	Imsi.
-
-valid_imsi(Imsi) when is_binary(Imsi), byte_size(Imsi) =:= 15 ->
-	is_digit_binary(Imsi);
-valid_imsi(Imsi) when is_list(Imsi), length(Imsi) =:= 15 ->
-	lists:all(fun is_digit/1, Imsi);
-valid_imsi(_) ->
-	false.
-
-is_digit_binary(Bin) ->
-	lists:all(fun is_digit/1, binary:bin_to_list(Bin)).
-
-is_digit(Char) ->
-	Char >= $0 andalso Char =< $9.
 
 first_or_undefined([Value | _]) -> Value;
 first_or_undefined([]) -> undefined.
@@ -763,12 +729,6 @@ swm_mismatched_permanent_identity_requests_aka_identity_test() ->
 	?assertEqual({request, identity_mismatch},
 		     swm_response_identity_decision(EAP, <<"311435300070580">>)).
 
-normalize_imsi_removes_3gpp_nai_leading_zero_for_lookup_log_test() ->
-	?assertEqual(<<"311435300070580">>,
-		     normalize_imsi(imsi_from_nai(<<"0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org">>))),
-	?assertEqual("311435300070580",
-		     normalize_imsi(imsi_from_nai("0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org"))).
-
 %% Pending requests: an entry is removed once its request is answered, however
 %% it is answered, so that a later answer reaches the request waiting for it.
 pending_test_() ->
@@ -934,5 +894,59 @@ der_tells_the_fsm_the_epdg_test() ->
 		exit(Swm, kill),
 		timer:sleep(50)
 	end.
+
+% A login without an IMSI does not reach the UE FSM or the HSS.
+login_without_imsi_is_rejected_test() ->
+	Caps = #diameter_caps{origin_host = {"aaa", "dra"}, origin_realm = {"r", "r"}},
+	Identity = <<"2abcdef@nai.epc.mnc435.mcc311.3gppnetwork.org">>,
+	Payload = <<2, 7, (5 + byte_size(Identity)):16, 1, Identity/binary>>,
+	[begin
+		DER = #'DER'{'Session-Id' = "gw;1", 'Origin-Host' = "gw", 'Origin-Realm' = "r",
+			     'Auth-Application-Id' = 1, 'Auth-Request-Type' = 3, 'User-Name' = UserName,
+			     'EAP-Payload' = Payload},
+		{reply, #'DEA'{'Result-Code' = 5003, 'EAP-Payload' = Eap}} =
+			handle_request(#diameter_packet{msg = DER, errors = []}, svc, {peer, Caps}),
+		?assertMatch(<<?EAP_CODE_FAILURE, _/binary>>, iolist_to_binary(Eap)),
+		?assertEqual(undefined, aaa_ue_fsm:get_pid_by_imsi(undefined))
+	 end || UserName <- [[], ["2abcdef@nai.epc.mnc435.mcc311.3gppnetwork.org"], ["258405627015@nai.epc.mnc435.mcc311.3gppnetwork.org"]]].
+
+% Login (DER) and STR find the same user, whatever the form of the name is.
+login_and_str_find_the_same_user_test_() ->
+	{timeout, 30, fun() ->
+		Imsi = "31143530007051",
+		Test = self(),
+		Fsm = spawn(fun Loop() ->
+			receive {'$gen_call', From, Req} ->
+				gen_statem:reply(From, {error, 5012}),
+				Test ! {fsm_call, element(1, Req)},
+				Loop()
+			end
+		end),
+		register(aaa_ue_fsm:get_server_name_by_imsi(Imsi), Fsm),
+		{ok, Server} = aaa_diameter_swm:start_link(),
+		unlink(Server),
+		Caps = #diameter_caps{origin_host = {"aaa", "dra"}, origin_realm = {"r", "r"}},
+		try
+			[begin
+				DER = #'DER'{'Session-Id' = "gw;1", 'Origin-Host' = "gw", 'Origin-Realm' = "r",
+					     'Auth-Application-Id' = 1, 'Auth-Request-Type' = 3, 'User-Name' = [Name],
+					     'EAP-Payload' = term_to_binary(#{})},
+				{reply, #'DEA'{'User-Name' = [Name]}} =
+					handle_request(#diameter_packet{msg = DER, errors = []}, svc, {peer, Caps}),
+				?assertEqual(rx_access_auth_request, receive {fsm_call, A} -> A after 500 -> none end),
+				STR = #'STR'{'Session-Id' = "gw;1", 'Termination-Cause' = 1, 'User-Name' = [Name]},
+				{reply, #'STA'{'Result-Code' = 5012}} =
+					handle_request(#diameter_packet{msg = STR, errors = []}, svc, {peer, Caps}),
+				?assertEqual(rx_access_session_termination, receive {fsm_call, B} -> B after 500 -> none end)
+			 end || Digit <- ["", "0", "6"], Realm <- ["", "@nai.epc.mnc435.mcc311.3gppnetwork.org"],
+				Name <- [Digit ++ Imsi ++ Realm], length(Digit ++ Imsi) < 15 orelse Realm =/= ""]
+		after
+			[begin
+				Ref = monitor(process, Pid),
+				exit(Pid, kill),
+				receive {'DOWN', Ref, process, Pid, _} -> ok end
+			 end || Pid <- [Fsm, Server]]
+		end
+	end}.
 
 -endif.
