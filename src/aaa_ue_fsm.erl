@@ -49,10 +49,10 @@
 -export([usable_mip6_agent_info/1]).
 -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
          ev_rx_access_reauth_answer/2, ev_rx_access_auth_request_cmd/2,
-         ev_rx_access_auth_failure/2, ev_rx_access_session_termination/3, ev_rx_access_abort_session_answer/2,
+         ev_rx_access_auth_failure/2, ev_rx_access_session_termination/3, ev_rx_access_abort_session_answer/3,
          ev_rx_swm_der_auth_req/2, ev_rx_swm_der_auth_compl/2,
-         ev_rx_swm_reauth_answer/2, ev_rx_swm_auth_request/1,
-         ev_rx_swm_str/2, ev_rx_swm_asa/1,
+         ev_rx_swm_reauth_answer/3, ev_rx_swm_auth_request/1,
+         ev_rx_swm_str/2, ev_rx_swm_asa/2,
          ev_rx_swx_maa/2, ev_rx_swx_saa/2, ev_rx_swx_ppr/2, ev_rx_swx_rtr/1,
          ev_rx_s6b_aar/2, ev_rx_s6b_str/2, ev_rx_s6b_raa/2, ev_rx_s6b_asa/2]).
 -export([state_new/3,
@@ -81,12 +81,14 @@
         apn                        :: string(),
         access_if                  :: swm | sta | undefined,
         access_type                :: s2b | s2a | undefined,
-        access_gateway_host        :: string() | undefined,
+        %% SWm: #{origin_host, origin_realm, peer} of the DER, see aaa_diameter_swm.
+        access_gateway_host        :: string() | map() | undefined,
         access_session_id          :: string() | undefined,
 	        access_auth_final = false  :: boolean(),
 	        access_sess_active = false :: boolean(), %% STa only, see swm_sessions for SWm
 	        %% Active SWm sessions (one per IKE SA / PDN connection, TS 29.273
-	        %% 7.1.2.1.1), keyed by the SWm Session-Id: #{apn => APN, epdg => Origin-Host}.
+	        %% 7.1.2.1.1), keyed by the SWm Session-Id: #{apn => APN,
+	        %% nai => permanent NAI, epdg => access_gateway_host}.
 	        swm_sessions = #{}         :: map(),
 	        %% Access STR waiting for its SAR USER_DEREGISTRATION answer.
 	        str_pending                :: {swm | sta, SessionId :: term()} | undefined,
@@ -101,7 +103,7 @@
 	        access_auth_keying_material = #{} :: map(),
 	        s6b_resp_pid               :: pid() | undefined,
 	        %% Active S6b sessions (one per PDN connection, TS 29.273 9.1.2.3.1),
-	        %% keyed by the S6b Session-Id: #{apn => APN, agent_info => MIP6-Agent-Info}.
+	        %% keyed by the S6b Session-Id: #{apn => APN, nai => NAI, agent_info => MIP6-Agent-Info}.
 	        s6b_sessions = #{}         :: map(),
 	        %% S6b AAR waiting for its SAR PGW_UPDATE answer: {SessionId, Session}.
 	        s6b_pending                :: {term(), map()} | undefined,
@@ -143,14 +145,15 @@ ev_rx_access_auth_request(Pid, {AccessIf, AccessType, GatewayHost, SessionId, NA
         exit:Err ->
                 {error, Err}
         end.
-ev_rx_swm_reauth_answer(Pid, Result) ->
+ev_rx_swm_reauth_answer(Pid, SessionId, Result) ->
         lager:info("ue_fsm ev_rx_swm_reauth_answer~n", []),
-        ev_rx_access_reauth_answer(Pid, {swm, Result}).
+        ev_rx_access_reauth_answer(Pid, {swm, SessionId, Result}).
 
-ev_rx_access_reauth_answer(Pid, {AccessIf, Result}) ->
+%% SessionId: of the RAR; undefined for STa.
+ev_rx_access_reauth_answer(Pid, {AccessIf, SessionId, Result}) ->
         lager:info("ue_fsm ev_rx_access_reauth_answer access_if=~p~n", [AccessIf]),
         try
-                gen_statem:call(Pid, {rx_access_reauth_answer, AccessIf, Result})
+                gen_statem:call(Pid, {rx_access_reauth_answer, AccessIf, SessionId, Result})
         catch
         exit:Err ->
                 {error, Err}
@@ -205,14 +208,15 @@ ev_rx_access_session_termination(Pid, AccessIf, SessionId) ->
                 {error, Err}
         end.
 
-ev_rx_swm_asa(Pid) ->
+ev_rx_swm_asa(Pid, SessionId) ->
         lager:info("ue_fsm ev_rx_swm_asa~n", []),
-        ev_rx_access_abort_session_answer(Pid, swm).
+        ev_rx_access_abort_session_answer(Pid, swm, SessionId).
 
-ev_rx_access_abort_session_answer(Pid, AccessIf) ->
-        lager:info("ue_fsm ev_rx_access_abort_session_answer access_if=~p~n", [AccessIf]),
+%% SessionId: of the ASR; undefined for STa.
+ev_rx_access_abort_session_answer(Pid, AccessIf, SessionId) ->
+        lager:info("ue_fsm ev_rx_access_abort_session_answer access_if=~p session_id=~p~n", [AccessIf, SessionId]),
         try
-                gen_statem:call(Pid, {rx_access_abort_session_answer, AccessIf})
+                gen_statem:call(Pid, {rx_access_abort_session_answer, AccessIf, SessionId})
         catch
         exit:Err ->
                 {error, Err}
@@ -414,10 +418,19 @@ add_access_session(#ue_fsm_data{access_if = swm, access_session_id = undefined} 
         Data;
 add_access_session(#ue_fsm_data{access_if = swm, access_session_id = SessionId,
                                 swm_sessions = Sessions} = Data) ->
-        Session = #{apn => Data#ue_fsm_data.apn, epdg => Data#ue_fsm_data.access_gateway_host},
+        Session = #{apn => Data#ue_fsm_data.apn,
+                    nai => permanent_nai(Data),
+                    epdg => Data#ue_fsm_data.access_gateway_host},
         Data#ue_fsm_data{swm_sessions = maps:put(conv:session_id(SessionId), Session, Sessions)};
 add_access_session(Data) ->
         Data#ue_fsm_data{access_sess_active = true}.
+
+%% The permanent identity with the realm of the login name.
+permanent_nai(#ue_fsm_data{imsi = Imsi, nai = NAI}) ->
+        case binary:split(identity_binary(NAI), <<"@">>) of
+        [_User, Realm] -> lists:concat([Imsi, "@", binary_to_list(Realm)]);
+        _ -> Imsi
+        end.
 
 access_sess_active(#ue_fsm_data{access_sess_active = StaActive, swm_sessions = SwmSessions}) ->
         StaActive orelse map_size(SwmSessions) > 0.
@@ -460,14 +473,12 @@ tx_access_login_rejected(#ue_fsm_data{access_if = swm, access_auth_keying_materi
 tx_access_login_rejected(Data, Error) ->
         tx_access_auth_complete_response(Data, Error).
 
-tx_access_reauth_request(#ue_fsm_data{access_if = swm, imsi = Imsi}) ->
-        aaa_diameter_swm:tx_reauth_request(Imsi);
-tx_access_reauth_request(#ue_fsm_data{access_if = sta, imsi = Imsi}) ->
-        aaa_diameter_sta:tx_reauth_request(Imsi);
-tx_access_reauth_request(Data) ->
-        lager:error("No access reauth request sender for access_if=~p~n",
-                    [Data#ue_fsm_data.access_if]),
-        {error, unsupported_access_if}.
+%% One RAR per SWm session whose APN changed. The STa session is one per user.
+tx_access_reauth_requests(ChangedApns, #ue_fsm_data{imsi = Imsi, swm_sessions = SwmSessions} = Data) ->
+        [aaa_diameter_swm:tx_reauth_request(SessionId, maps:get(nai, Session, Imsi), maps:get(epdg, Session, undefined))
+         || {SessionId, #{apn := Apn} = Session} <- maps:to_list(SwmSessions), lists:member(Apn, ChangedApns)],
+        [aaa_diameter_sta:tx_reauth_request(Imsi) || Data#ue_fsm_data.access_sess_active],
+        ok.
 
 %% Answer the side that sent the STR: access_if is the side of the latest login.
 tx_access_session_termination_answer(#ue_fsm_data{str_pending = {swm, SessionId}, imsi = Imsi}, DiaRC) ->
@@ -482,14 +493,12 @@ tx_access_session_termination_answer(Data, DiaRC) ->
                     [Data#ue_fsm_data.str_pending, aaa_log:safe(DiaRC)]),
         {error, unsupported_access_if}.
 
-tx_access_abort_session_request(#ue_fsm_data{access_if = swm, imsi = Imsi}) ->
-        aaa_diameter_swm:tx_as_request(Imsi);
-tx_access_abort_session_request(#ue_fsm_data{access_if = sta, imsi = Imsi}) ->
-        aaa_diameter_sta:tx_as_request(Imsi);
-tx_access_abort_session_request(Data) ->
-        lager:error("No access abort-session request sender for access_if=~p~n",
-                    [Data#ue_fsm_data.access_if]),
-        {error, unsupported_access_if}.
+%% One ASR per access session.
+tx_access_abort_session_requests(#ue_fsm_data{imsi = Imsi, swm_sessions = SwmSessions} = Data) ->
+        [aaa_diameter_swm:tx_as_request(SessionId, maps:get(nai, Session, Imsi), maps:get(epdg, Session, undefined))
+         || {SessionId, Session} <- maps:to_list(SwmSessions)],
+        [aaa_diameter_sta:tx_as_request(Imsi) || Data#ue_fsm_data.access_sess_active],
+        ok.
 
 s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt) ->
         Authz0 = Data#ue_fsm_data.s6b_authz,
@@ -579,11 +588,10 @@ handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mi
                               "PGW identity not stored on the HSS, check the PGW configuration "
                               "imsi=~p session_id=~p apn=~p agent_info=~p~n",
                               [Data#ue_fsm_data.imsi, SessionId, Apn, AgentInfoOpt]),
-                Session = #{apn => Apn, agent_info => AgentInfoOpt, vni => VNIOpt, pgw => Pgw},
+                Session = #{apn => Apn, nai => NAI, agent_info => AgentInfoOpt, vni => VNIOpt, pgw => Pgw},
                 S6bAuthz = s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt),
                 aaa_diameter_s6b:tx_aa_answer(Pid, #epdg_dia_rc{result_code = 2001, s6b_authz = S6bAuthz}),
-                Data1 = Data#ue_fsm_data{s6b_sessions = maps:put(SessionId, Session, Data#ue_fsm_data.s6b_sessions),
-                                          nai = NAI},
+                Data1 = Data#ue_fsm_data{s6b_sessions = maps:put(SessionId, Session, Data#ue_fsm_data.s6b_sessions)},
                 {keep_state, Data1, [{reply,From,ok}]};
         {_, true} ->
                 %% TS 29.273 9.1.2.2.3: update the PGW identity on the HSS for
@@ -599,10 +607,9 @@ handle_s6b_aar({Pid, _Tag} = From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mi
                 case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
                                                                 ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE',
                                                                 Apn, AgentInfoOpt, Extra) of
-                ok ->   Session = #{apn => Apn, agent_info => AgentInfoOpt, vni => VNIOpt, pgw => Pgw},
+                ok ->   Session = #{apn => Apn, nai => NAI, agent_info => AgentInfoOpt, vni => VNIOpt, pgw => Pgw},
                         Data1 = Data#ue_fsm_data{s6b_resp_pid = Pid,
                                                   s6b_pending = {SessionId, Session},
-                                                  nai = NAI,
                                                   s6b_authz = s6b_authz_for_aaa(Data, Mip6FeatureVectorOpt)},
                         {next_state, state_authenticated_wait_swx_saa, Data1, [{reply,From,ok}]};
                 {error, Err} -> {keep_state, Data, [{reply,From,{error, Err}}]}
@@ -1041,8 +1048,8 @@ state_new(internal, {rx_swx_ppr, N3UAopt}, Data) ->
         {keep_state, handle_swx_ppr_state_new(N3UAopt, Data)};
 
 %% Answers to re-authorizations of active sessions, as in state_authenticated.
-state_new({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
-        lager:info("ue_fsm state_new event=rx_access_reauth_answer access_if=~p result=~p~n", [AccessIf, aaa_log:safe(Result)]),
+state_new({call, From}, {rx_access_reauth_answer, AccessIf, SessionId, Result}, Data) ->
+        lager:info("ue_fsm state_new event=rx_access_reauth_answer access_if=~p session_id=~p result=~p~n", [AccessIf, SessionId, aaa_log:safe(Result)]),
         {keep_state, Data, [{reply,From,ok}]};
 state_new({call, From}, {rx_s6b_raa, Result}, Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_raa ~p~n", [aaa_log:safe(Result)]),
@@ -1225,9 +1232,9 @@ state_authenticated(internal, {rx_swx_ppr, N3UAopt}, Data) ->
         handle_swx_ppr_authenticated(Data, Data1),
         {keep_state, Data1};
 
-state_authenticated({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_access_reauth_answer access_if=~p result=~p, ~p~n",
-                   [AccessIf, aaa_log:safe(Result), aaa_log:safe(Data)]),
+state_authenticated({call, From}, {rx_access_reauth_answer, AccessIf, SessionId, Result}, Data) ->
+        lager:info("ue_fsm state_authenticated event=rx_access_reauth_answer access_if=~p session_id=~p result=~p, ~p~n",
+                   [AccessIf, SessionId, aaa_log:safe(Result), aaa_log:safe(Data)]),
         %% SWx PPA was already answered immediately when PPR was received, nothing to do here.
         {keep_state, Data, [{reply,From,ok}]};
 
@@ -1249,10 +1256,7 @@ state_authenticated({call, From}, {rx_access_auth_failure, SessionId}, Data) ->
 
 state_authenticated({call, From}, rx_swx_rtr, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
-        case {pgw_sess_active(Data), access_sess_active(Data)} of
-        {true, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]};
-        {false, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]} %% TODO: proper state for s6b
-        end;
+        {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]};
 
 state_authenticated({call, From}, Ev, Data) ->
         lager:info("ue_fsm state_authenticated: Unexpected call event ~p, ~p~n", [aaa_log:safe(Ev), aaa_log:safe(Data)]),
@@ -1390,7 +1394,7 @@ handle_swx_ppr_authenticated(OldData, NewData) ->
         {true, [_ | _]} ->
                 lager:info("ue_fsm imsi=~p: SWx PPR changed the APN configuration of active APNs ~p, "
                            "re-authorizing the access session~n", [NewData#ue_fsm_data.imsi, ChangedApns]),
-                tx_access_reauth_request(NewData);
+                tx_access_reauth_requests(ChangedApns, NewData);
         _ ->
                 lager:info("ue_fsm imsi=~p: SWx PPR did not change the APN configuration of an active "
                            "access session, no access re-authorization~n", [NewData#ue_fsm_data.imsi])
@@ -1399,7 +1403,7 @@ handle_swx_ppr_authenticated(OldData, NewData) ->
         {true, true} ->
                 lager:info("ue_fsm imsi=~p: SWx PPR changed the trace data, re-authorizing the PGW sessions~n",
                            [NewData#ue_fsm_data.imsi]),
-                [aaa_diameter_s6b:tx_reauth_request(SessionId, NewData#ue_fsm_data.nai,
+                [aaa_diameter_s6b:tx_reauth_request(SessionId, maps:get(nai, Session, NewData#ue_fsm_data.nai),
                                                     maps:get(pgw, Session, undefined))
                  || {SessionId, Session} <- maps:to_list(NewData#ue_fsm_data.s6b_sessions)];
         _ ->
@@ -1499,7 +1503,7 @@ state_dereg_net_initiated_wait_s6b_asa(enter, _OldState, Data) ->
         [] ->
                 {keep_state, Data, {state_timeout, 0, s6b_asa_timeout}};
         Sessions ->
-                [aaa_diameter_s6b:tx_as_request(SessionId, Data#ue_fsm_data.nai, maps:get(pgw, Session, undefined))
+                [aaa_diameter_s6b:tx_as_request(SessionId, maps:get(nai, Session, Data#ue_fsm_data.nai), maps:get(pgw, Session, undefined))
                  || {SessionId, Session} <- Sessions],
                 {keep_state, Data, {state_timeout,?TIMEOUT_VAL_WAIT_S6b_ANSWER,s6b_asa_timeout}}
         end;
@@ -1508,47 +1512,85 @@ state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, SessionId, Res
         lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_s6b_asa SessionId=~p result=~p~n",
                    [SessionId, aaa_log:safe(Result)]),
         Data1 = Data#ue_fsm_data{s6b_sessions = maps:remove(SessionId, Data#ue_fsm_data.s6b_sessions)},
-        case pgw_sess_active(Data1) of
-        false -> {next_state, state_dereg_net_initiated_wait_swm_asa, Data1, [{reply,From,ok}]};
-        true -> {keep_state, Data1, [{reply,From,ok}]}
-        end;
-
-state_dereg_net_initiated_wait_s6b_asa({call, From}, rx_swx_rtr, Data) ->
-    lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
-    %% We are already tearing down in an ordered manner, accept and do nothing.
-    {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
+        dereg_wait_s6b_asa_next(Data1, {reply,From,ok});
 
 state_dereg_net_initiated_wait_s6b_asa({call, From}, Ev, Data) ->
-        lager:notice("ue_fsm state_dereg_net_initiated_wait_s6b_asa: Unexpected call event ~p, ~p~n", [aaa_log:safe(Ev), aaa_log:safe(Data)]),
-        {keep_state, Data, [{reply,From,ok}]};
+        {Reply, Data1} = handle_event_during_net_dereg(Ev, Data),
+        dereg_wait_s6b_asa_next(Data1, {reply,From,Reply});
 
 state_dereg_net_initiated_wait_s6b_asa(state_timeout, s6b_asa_timeout, Data) ->
         {next_state, state_dereg_net_initiated_wait_swm_asa, Data}.
 
+dereg_wait_s6b_asa_next(Data, Reply) ->
+        case pgw_sess_active(Data) of
+        false -> {next_state, state_dereg_net_initiated_wait_swm_asa, Data, [Reply]};
+        true -> {keep_state, Data, [Reply]}
+        end.
+
+%% The HSS ended the user: sessions that end meanwhile are only removed, without
+%% SAR USER_DEREGISTRATION (the HSS has already removed the registration). Nothing
+%% new is authorized. Returns the reply: every request gets its answer.
+handle_event_during_net_dereg({rx_access_session_termination, AccessIf, SessionId}, Data) ->
+        case take_access_session(AccessIf, SessionId, Data) of
+        {ok, Data1} -> {{ok, 2001}, Data1};
+        error -> {{error, 5002}, Data} %% UNKNOWN_SESSION_ID
+        end;
+handle_event_during_net_dereg({rx_s6b_str, SessionId}, #ue_fsm_data{s6b_sessions = Sessions} = Data) ->
+        case maps:take(SessionId, Sessions) of
+        {_Session, Rest} -> {{ok, #epdg_dia_rc{result_code = 2001}}, Data#ue_fsm_data{s6b_sessions = Rest}};
+        error -> {{error, 5002}, Data} %% UNKNOWN_SESSION_ID
+        end;
+handle_event_during_net_dereg(rx_swx_rtr, Data) ->
+        %% We are already tearing down in an ordered manner, accept and do nothing.
+        {{error, dereg_in_progress}, Data};
+handle_event_during_net_dereg(Ev, Data) ->
+        lager:notice("ue_fsm network initiated deregistration: event ~p~n", [aaa_log:safe(Ev)]),
+        case event_name(Ev) of
+        Name when Name =:= rx_access_auth_request; Name =:= rx_access_auth_complete;
+                  Name =:= rx_access_auth_request_cmd ->
+                {{error, 5012}, Data}; %% UNABLE_TO_COMPLY
+        rx_s6b_aar ->
+                {{error, dereg_in_progress}, Data};
+        _ ->
+                {ok, Data}
+        end.
+
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% state_dereg_net_initiated_wait_swm_asa:
 %% HSS asked us to do deregistration towards the user.
-%% S6b (PGW) was already torn down. Now transmit SWm ASR towards ePDG and wait for ASA back.
+%% S6b (PGW) was already torn down. Now transmit an ASR for every access session
+%% (SWm towards its ePDG, STa) and wait for their ASAs, or the timeout: the
+%% access network may not answer.
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 state_dereg_net_initiated_wait_swm_asa(enter, _OldState, Data) ->
-        tx_access_abort_session_request(Data),
-        {keep_state, Data, {state_timeout,?TIMEOUT_VAL_WAIT_SWm_ANSWER,swm_asa_timeout}};
+        case access_sess_active(Data) of
+        false ->
+                {keep_state, Data, {state_timeout, 0, swm_asa_timeout}};
+        true ->
+                tx_access_abort_session_requests(Data),
+                {keep_state, Data, {state_timeout,?TIMEOUT_VAL_WAIT_SWm_ANSWER,swm_asa_timeout}}
+        end;
 
-state_dereg_net_initiated_wait_swm_asa({call, From}, {rx_access_abort_session_answer, _AccessIf}, Data) ->
-        {stop_and_reply, normal, [{reply,From,ok}], Data};
-
-state_dereg_net_initiated_wait_swm_asa({call, From}, rx_swx_rtr, Data) ->
-    lager:info("ue_fsm state_dereg_net_initiated_wait_swm_asa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
-    %% We are already tearing down in an ordered manner, accept and do nothing.
-    {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
+%% Whatever the result is, there is no session left to wait for.
+state_dereg_net_initiated_wait_swm_asa({call, From}, {rx_access_abort_session_answer, AccessIf, SessionId}, Data) ->
+        case take_access_session(AccessIf, SessionId, Data) of
+        {ok, Data1} -> dereg_wait_swm_asa_next(Data1, {reply,From,ok});
+        error -> {keep_state, Data, [{reply,From,ok}]}
+        end;
 
 state_dereg_net_initiated_wait_swm_asa({call, From}, Ev, Data) ->
-        lager:notice("ue_fsm state_dereg_net_initiated_wait_swm_asa: Unexpected call event ~p, ~p~n", [aaa_log:safe(Ev), aaa_log:safe(Data)]),
-        {keep_state, Data, [{reply,From,ok}]};
+        {Reply, Data1} = handle_event_during_net_dereg(Ev, Data),
+        dereg_wait_swm_asa_next(Data1, {reply,From,Reply});
 
 state_dereg_net_initiated_wait_swm_asa(state_timeout, swm_asa_timeout, _Data) ->
         {stop, normal}.
+
+dereg_wait_swm_asa_next(Data, Reply) ->
+        case access_sess_active(Data) of
+        false -> {stop_and_reply, normal, [Reply], Data};
+        true -> {keep_state, Data, [Reply]}
+        end.
 
 -ifdef(TEST).
 
@@ -1661,7 +1703,7 @@ s6b_aar_after_eap_success_is_processed_when_pgw_session_exists_test() ->
         Data = #ue_fsm_data{imsi = "311435300070580",
                             access_if = sta,
                             access_sess_active = true,
-                            s6b_sessions = #{"s6b;1" => #{apn => "internet", agent_info => []}},
+                            s6b_sessions = #{"s6b;1" => #{apn => "internet", nai => s6b_nai(), agent_info => []}},
                             s6b_authz = #{non_3gpp_user_data => []}},
         Event = {rx_s6b_aar, "s6b;1", "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org",
                  "internet", [], [], [], undefined},
@@ -1701,7 +1743,10 @@ authenticated_data() ->
                      s6b_sessions = #{"s6b;1" => #{apn => "ims", agent_info => []}}}.
 
 swm_session(Apn) ->
-        #{apn => Apn, epdg => "epdg.localdomain"}.
+        #{apn => Apn, nai => "311435300070580@nai.epc.example", epdg => epdg()}.
+
+epdg() ->
+        #{origin_host => "epdg.localdomain", origin_realm => "localdomain", peer => "dra.localdomain"}.
 
 state_changing_events_are_postponed_while_sar_outstanding_test() ->
         Data = authenticated_data(),
@@ -1722,7 +1767,7 @@ answers_are_acknowledged_while_sar_outstanding_test() ->
                   ?assertEqual({keep_state, Data, [{reply, From, ok}]},
                                state_authenticated_wait_swx_saa({call, From}, Ev, Data))
           end,
-          [{rx_s6b_raa, ok}, {rx_access_reauth_answer, swm, ok},
+          [{rx_s6b_raa, ok}, {rx_access_reauth_answer, swm, <<"epdg;1">>, ok},
            {rx_access_auth_request_cmd, swm}]).
 
 unexpected_event_while_sar_outstanding_is_refused_test() ->
@@ -1877,11 +1922,13 @@ expect_swx_call() ->
         after 200 -> no_swx_call
         end.
 
+s6b_nai() -> "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org".
+
 ims_session() -> #{apn => "ims", agent_info => [], vni => [], pgw => undefined}.
 pgw_agent_info() ->
         [#'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = [{10,0,0,1}]}].
 
-internet_session() -> #{apn => "internet", agent_info => pgw_agent_info(), vni => [], pgw => undefined}.
+internet_session() -> #{apn => "internet", nai => s6b_nai(), agent_info => pgw_agent_info(), vni => [], pgw => undefined}.
 
 aar_for_second_pdn_connection_sends_pgw_update_test() ->
         with_fake_swx(fun() ->
@@ -1959,7 +2006,7 @@ aar_without_mip6_agent_info_is_authorized_without_pgw_update_test() ->
                                   state_authenticated({call, From}, Ev, Data),
                           ?assertEqual(no_swx_call, expect_swx_call()),
                           ?assertMatch(#epdg_dia_rc{result_code = 2001}, expect_s6b_aaa()),
-                          ?assertEqual(#{apn => "internet", agent_info => AgentInfo, vni => [], pgw => undefined},
+                          ?assertEqual(#{apn => "internet", nai => s6b_nai(), agent_info => AgentInfo, vni => [], pgw => undefined},
                                        maps:get("s6b;2", Data1#ue_fsm_data.s6b_sessions)),
                           ?assertEqual(undefined, Data1#ue_fsm_data.s6b_pending)
                   end,
@@ -1986,7 +2033,7 @@ aar_on_existing_session_sends_pgw_update_test() ->
                 ?assertEqual({sar, {"311435300070580", 13, "internet", NewAgentInfo,
                                     #{visited_network_identifier => [], context_identifier => []}}},
                              expect_swx_call()),
-                ?assertEqual({"s6b;2", #{apn => "internet", agent_info => NewAgentInfo, vni => [], pgw => undefined}},
+                ?assertEqual({"s6b;2", #{apn => "internet", nai => s6b_nai(), agent_info => NewAgentInfo, vni => [], pgw => undefined}},
                              Data1#ue_fsm_data.s6b_pending)
         end).
 
@@ -2185,10 +2232,10 @@ ppr_reauth(Data, _OldN3UA, PprN3UA) ->
 
 ppr_changing_active_apn_reauthorizes_access_only_test() ->
         %% e.g. the HSS learnt the ims PGW from an S6a NOR
-        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+        ?assertEqual({{rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}, no_s6b_call},
                      ppr_reauth(n3ua([ims_config([])]), n3ua([ims_config(pgw_agent_info())]))),
         %% e.g. the PGW identity was deleted on the HSS (OAM)
-        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+        ?assertEqual({{rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}, no_s6b_call},
                      ppr_reauth(n3ua([ims_config(pgw_agent_info())]), n3ua([ims_config([])]))).
 
 ppr_with_unchanged_profile_does_not_reauthorize_test() ->
@@ -2201,13 +2248,14 @@ ppr_changing_inactive_apn_does_not_reauthorize_test() ->
                                                             'Max-Requested-Bandwidth-DL' = 2}])]),
         ?assertEqual({no_swm_call, no_s6b_call}, ppr_reauth(Old, New)).
 
-ppr_changing_s6b_session_apn_reauthorizes_access_test() ->
+ppr_changing_s6b_session_apn_reauthorizes_no_other_session_test() ->
         %% internet is used by an S6b session, not as the access APN
         Old = n3ua([ims_config([]), internet_config([])]),
         New = n3ua([ims_config([]), internet_config([#'AMBR'{'Max-Requested-Bandwidth-UL' = 1,
                                                             'Max-Requested-Bandwidth-DL' = 2}])]),
         Data = (ppr_data(Old))#ue_fsm_data{s6b_sessions = #{"s6b;2" => internet_session()}},
-        ?assertEqual({{rar, "311435300070580"}, no_s6b_call}, ppr_reauth(Data, Old, New)).
+        %% no access session of that APN
+        ?assertEqual({no_swm_call, no_s6b_call}, ppr_reauth(Data, Old, New)).
 
 ppr_changing_trace_data_reauthorizes_pgw_sessions_test() ->
         Old = n3ua([ims_config([])]),
@@ -2217,7 +2265,7 @@ ppr_changing_trace_data_reauthorizes_pgw_sessions_test() ->
 
 ppr_changing_wildcard_apn_config_reauthorizes_access_test() ->
         Wildcard = fun(AgentInfo) -> (ims_config(AgentInfo))#'APN-Configuration'{'Service-Selection' = "*"} end,
-        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+        ?assertEqual({{rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}, no_s6b_call},
                      ppr_reauth(n3ua([Wildcard([])]), n3ua([Wildcard(pgw_agent_info())]))).
 
 %% AAA-7: the APN-Configuration from the HSS reaches the DEA unchanged, with
@@ -2319,7 +2367,7 @@ ppr_change_detection_matches_session_apn_without_case_test() ->
         %% the S6b session was set up for "IMS", the profile says "ims"
         Data = (ppr_data(n3ua([ims_config([])])))#ue_fsm_data{
                  apn = "other", s6b_sessions = #{"s6b;1" => #{apn => "IMS", agent_info => [], vni => []}}},
-        ?assertEqual({{rar, "311435300070580"}, no_s6b_call},
+        ?assertEqual({{rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}, no_s6b_call},
                      ppr_reauth(Data, n3ua([ims_config([])]), n3ua([ims_config(pgw_agent_info())]))).
 
 postponed_access_str_without_access_session_is_unknown_session_test() ->
@@ -2445,7 +2493,7 @@ swm_login_adds_session_when_authorized_test() ->
                                            {rx_swx_saa, {ok, 1, #{non_3gpp_user_data => non_3gpp_user_data()}}},
                                            swm_login_data()),
                 ?assertEqual(#{<<"epdg;1">> => swm_session("ims"),
-                               <<"epdg;2">> => #{apn => "internet", epdg => "epdg2.localdomain"}},
+                               <<"epdg;2">> => #{apn => "internet", nai => "311435300070580", epdg => "epdg2.localdomain"}},
                              Data1#ue_fsm_data.swm_sessions),
                 ?assertMatch({dea_auth_resp, _, {ok, _}}, expect_swm_call())
         end).
@@ -2545,11 +2593,11 @@ ppr_during_login_reauthorizes_active_sessions_test() ->
                 New = n3ua([ims_config(pgw_agent_info())], [trace_info]),
                 {keep_state, Data1, [{reply, From, ok}]} = state_new({call, From}, {rx_swx_ppr, New}, Data),
                 ?assertEqual(New, stored_user_data(Data1)),
-                ?assertEqual({rar, "311435300070580"}, expect_swm_call()),
+                ?assertEqual({rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}, expect_swm_call()),
                 ?assertMatch({rar, "s6b;1", _, _}, expect_s6b_call()),
                 %% deferred while the MAA was pending
                 {keep_state, Data1} = state_new(internal, {rx_swx_ppr, New}, Data),
-                ?assertEqual({rar, "311435300070580"}, expect_swm_call()),
+                ?assertEqual({rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}, expect_swm_call()),
                 ?assertMatch({rar, "s6b;1", _, _}, expect_s6b_call()),
                 %% no active session: stored only
                 Data2 = Data#ue_fsm_data{swm_sessions = #{}, s6b_sessions = #{}},
@@ -2563,7 +2611,7 @@ reauth_answers_during_login_are_acknowledged_test() ->
         From = {self(), make_ref()},
         Data = authenticated_data(),
         [?assertEqual({keep_state, Data, [{reply, From, ok}]}, state_new({call, From}, Ev, Data))
-         || Ev <- [{rx_access_reauth_answer, swm, 2001}, {rx_s6b_raa, ok}, {rx_access_auth_request_cmd, swm}]],
+         || Ev <- [{rx_access_reauth_answer, swm, <<"epdg;1">>, 2001}, {rx_s6b_raa, ok}, {rx_access_auth_request_cmd, swm}]],
         Data1 = #ue_fsm_data{imsi = "311435300070580"},
         ?assertEqual({keep_state, Data1, [{reply, From, {error, no_access_session}}]},
                      state_new({call, From}, {rx_access_auth_request_cmd, swm}, Data1)).
@@ -2979,5 +3027,147 @@ source_logs_no_raw_terms_test() ->
         Raw = [C || [C] <- Calls,
                     re:run(C, "(?:^|[,\\s])(Data|Data1|Ev|Result|Reason|DiaRC)\\s*(?:,|$)") =/= nomatch],
         ?assertEqual([], Raw).
+
+%% RAR and ASR of the SWm sessions, network initiated deregistration.
+two_swm_sessions() ->
+        Other = #{apn => "internet", nai => "311435300070580@other.example", epdg => undefined},
+        swm_data(#{<<"epdg;1">> => swm_session("ims"), <<"epdg;2">> => Other}).
+
+swm_calls() ->
+        case expect_swm_call() of
+        no_swm_call -> [];
+        Call -> [Call | swm_calls()]
+        end.
+
+rar_only_for_the_session_whose_apn_changed_test() ->
+        Old = n3ua([ims_config([])]),
+        Data = (two_swm_sessions())#ue_fsm_data{s6b_authz = #{non_3gpp_user_data => Old}},
+        with_fake_swm(fun() ->
+                {keep_state, _, _} = state_authenticated({call, {self(), make_ref()}},
+                                                         {rx_swx_ppr, n3ua([ims_config(pgw_agent_info())])}, Data),
+                ?assertEqual([{rar, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()}], swm_calls())
+        end).
+
+rar_for_sta_session_test() ->
+        Old = n3ua([ims_config([])]),
+        %% access_if is the side of the latest login, not of the session
+        Data = (swm_data(#{}))#ue_fsm_data{access_sess_active = true, apn = "ims",
+                                           s6b_authz = #{non_3gpp_user_data => Old}},
+        with_fake_swm(fun() -> with_fake_server(aaa_diameter_sta, sta_call, fun() ->
+                {keep_state, _, _} = state_authenticated({call, {self(), make_ref()}},
+                                                         {rx_swx_ppr, n3ua([ims_config(pgw_agent_info())])}, Data),
+                ?assertEqual({rar, "311435300070580"}, receive {sta_call, Req} -> Req after 200 -> none end),
+                ?assertEqual([], swm_calls())
+        end) end).
+
+session_keeps_the_login_identity_test() ->
+        Login = fun(NAI) ->
+                Data = #ue_fsm_data{imsi = "311435300070580", nai = NAI, apn = "ims", access_if = swm,
+                                    access_session_id = "epdg;9", access_gateway_host = epdg()},
+                maps:get(<<"epdg;9">>, (login_succeeded(Data))#ue_fsm_data.swm_sessions)
+        end,
+        ?assertEqual(#{apn => "ims", nai => "311435300070580@nai.epc.example", epdg => epdg()},
+                     Login("0311435300070580@nai.epc.example")),
+        ?assertMatch(#{nai := "311435300070580@nai.epc.example"}, Login(<<"0311435300070580@nai.epc.example">>)),
+        ?assertMatch(#{nai := "311435300070580"}, Login("311435300070580")),
+        ?assertMatch(#{nai := "311435300070580"}, Login(undefined)).
+
+s6b_aar_keeps_the_login_nai_test() ->
+        with_fake_swx(fun() ->
+                Data = (authenticated_data())#ue_fsm_data{nai = "login@nai"},
+                {next_state, _, Data1, _} =
+                        state_authenticated({call, {self(), make_ref()}},
+                                            {rx_s6b_aar, "s6b;2", s6b_nai(), "internet", pgw_agent_info(), [], [], undefined},
+                                            Data),
+                ?assertMatch({sar, _}, expect_swx_call()),
+                ?assertEqual("login@nai", Data1#ue_fsm_data.nai),
+                ?assertMatch({"s6b;2", #{nai := "0311435300070580@nai.epc.mnc435.mcc311.3gppnetwork.org"}},
+                             Data1#ue_fsm_data.s6b_pending)
+        end).
+
+%% A process in the network initiated deregistration.
+with_dereg_fsm(Data, Fun) ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+        with_fake_server(aaa_diameter_sta, sta_call, fun() -> with_fake_server(aaa_diameter_s6b, s6b_call, fun() ->
+                {ok, Pid} = gen_statem:start(?MODULE, "311435300070580", []),
+                Ref = monitor(process, Pid),
+                try
+                        sys:replace_state(Pid, fun(_) -> {state_authenticated, Data} end),
+                        ok = ev_rx_swx_rtr(Pid),
+                        Fun(Pid),
+                        ?assertEqual(no_swx_call, expect_swx_call())
+                after
+                        exit(Pid, kill),
+                        receive {'DOWN', Ref, process, Pid, _} -> ok end
+                end
+        end) end) end) end).
+
+stopped(Pid) ->
+        Ref = monitor(process, Pid),
+        receive {'DOWN', Ref, process, Pid, _} -> true
+        after 1000 -> demonitor(Ref, [flush]), false
+        end.
+
+net_dereg_waits_for_every_asa_test() ->
+        with_dereg_fsm(two_swm_sessions(), fun(Pid) ->
+                ?assertEqual([{asr, <<"epdg;1">>, "311435300070580@nai.epc.example", epdg()},
+                              {asr, <<"epdg;2">>, "311435300070580@other.example", undefined}],
+                             lists:sort(swm_calls())),
+                ok = ev_rx_access_abort_session_answer(Pid, swm, <<"epdg;unknown">>),
+                ok = ev_rx_access_abort_session_answer(Pid, swm, "epdg;2"),
+                ok = ev_rx_access_abort_session_answer(Pid, swm, "epdg;2"),
+                ?assertEqual(true, is_process_alive(Pid)),
+                ok = ev_rx_access_abort_session_answer(Pid, swm, <<"epdg;1">>),
+                ?assertEqual(true, stopped(Pid))
+        end).
+
+net_dereg_ends_without_asa_test() ->
+        {keep_state, Data, {state_timeout, 10000, swm_asa_timeout}} =
+                with_fake_swm(fun() ->
+                        R = state_dereg_net_initiated_wait_swm_asa(enter, x, swm_data(#{<<"epdg;1">> => swm_session("ims")})),
+                        [_] = swm_calls(),
+                        R
+                end),
+        ?assertEqual({stop, normal}, state_dereg_net_initiated_wait_swm_asa(state_timeout, swm_asa_timeout, Data)).
+
+net_dereg_of_sta_session_test() ->
+        with_dereg_fsm((swm_data(#{}))#ue_fsm_data{access_sess_active = true}, fun(Pid) ->
+                ?assertEqual({asr, "311435300070580"}, receive {sta_call, Req} -> Req after 500 -> none end),
+                ?assertEqual([], swm_calls()),
+                ok = ev_rx_access_abort_session_answer(Pid, sta, undefined),
+                ?assertEqual(true, stopped(Pid))
+        end).
+
+net_dereg_without_access_session_test() ->
+        Data = (two_s6b_sessions_data())#ue_fsm_data{swm_sessions = #{}, s6b_sessions = #{"s6b;1" => ims_session()}},
+        with_dereg_fsm(Data, fun(Pid) ->
+                ?assertMatch({asr, "s6b;1", _, _}, expect_s6b_call()),
+                ok = ev_rx_s6b_asa(Pid, {"s6b;1", ok}),
+                ?assertEqual(true, stopped(Pid)),
+                ?assertEqual([], swm_calls())
+        end).
+
+net_dereg_answers_requests_test() ->
+        Data = (two_swm_sessions())#ue_fsm_data{s6b_sessions = #{"s6b;1" => ims_session(), "s6b;2" => internet_session()}},
+        with_dereg_fsm(Data, fun(Pid) ->
+                %% waiting for the S6b ASAs
+                ?assertEqual({error, 5002}, ev_rx_access_session_termination(Pid, swm, "epdg;unknown")),
+                ?assertEqual({ok, 2001}, ev_rx_access_session_termination(Pid, swm, "epdg;2")),
+                ?assertEqual({error, 5002}, ev_rx_access_session_termination(Pid, swm, "epdg;2")),
+                ?assertEqual({error, 5002}, ev_rx_s6b_str(Pid, "s6b;unknown")),
+                ?assertMatch({ok, #epdg_dia_rc{result_code = 2001}}, ev_rx_s6b_str(Pid, "s6b;1")),
+                ?assertEqual({error, 5012}, gen_statem:call(Pid, access_auth_request_event())),
+                ?assertEqual({error, dereg_in_progress}, gen_statem:call(Pid, s6b_aar_event())),
+                ?assertEqual({error, dereg_in_progress}, ev_rx_swx_rtr(Pid)),
+                ?assertEqual(ok, gen_statem:call(Pid, {rx_swx_ppr, []})),
+                %% the last S6b session: on to the access sessions that are left
+                ?assertMatch({ok, #epdg_dia_rc{result_code = 2001}}, ev_rx_s6b_str(Pid, "s6b;2")),
+                ?assertMatch([{asr, <<"epdg;1">>, _, _}], swm_calls()),
+                ?assertEqual({error, 5012}, gen_statem:call(Pid, access_auth_request_event())),
+                ?assertEqual({error, 5002}, ev_rx_s6b_str(Pid, "s6b;2")),
+                %% the STR of the last session ends the wait
+                ?assertEqual({ok, 2001}, ev_rx_access_session_termination(Pid, swm, "epdg;1")),
+                ?assertEqual(true, stopped(Pid))
+        end).
 
 -endif.

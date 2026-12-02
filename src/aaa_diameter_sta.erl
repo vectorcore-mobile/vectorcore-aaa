@@ -186,7 +186,7 @@ do_handle_cast({der_auth_compl_req, Imsi, Apn}, State) ->
 
 do_handle_cast({raa, Imsi, Result}, State) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
-	Pid when is_pid(Pid) -> aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {sta, Result});
+	Pid when is_pid(Pid) -> aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {sta, undefined, Result});
 	undefined -> ok
 	end,
 	{noreply, State};
@@ -225,7 +225,7 @@ do_handle_cast({str, Imsi, SessionId}, State) ->
 do_handle_cast({asa, Imsi}, State) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, sta);
+		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, sta, undefined);
 	undefined ->
 		ok
 	end,

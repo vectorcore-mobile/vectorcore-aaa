@@ -37,6 +37,8 @@ peer_down(_SvcName, Peer, State) ->
 pick_peer([Peer | _], _, _SvcName, _State) ->
 	{ok, Peer}.
 
+%% Destination-Host/-Realm: the session's ePDG, set by aaa_diameter_swm when known,
+%% otherwise the picked peer.
 prepare_request(Packet, SvcName, Peer) ->
 	aaa_log:guard(fun() -> do_prepare_request(Packet, SvcName, Peer) end).
 
@@ -44,18 +46,21 @@ do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req
 	#diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'RAR'{'Origin-Host' = OH,
 			'Origin-Realm' = OR,
-			'Destination-Realm' = DR,
-			'Destination-Host' = DH},
+			'Destination-Realm' = default(Req#'RAR'.'Destination-Realm', DR),
+			'Destination-Host' = default(Req#'RAR'.'Destination-Host', DH)},
 	lager:debug("SWm prepare RAR: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg};
 do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}) when is_record(Req, 'ASR') ->
 	#diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'ASR'{'Origin-Host' = OH,
 			'Origin-Realm' = OR,
-			'Destination-Realm' = DR,
-			'Destination-Host' = DH},
+			'Destination-Realm' = default(Req#'ASR'.'Destination-Realm', DR),
+			'Destination-Host' = default(Req#'ASR'.'Destination-Host', DH)},
 	lager:debug("SWm prepare ASR: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg}.
+
+default(undefined, Default) -> Default;
+default(Value, _Default) -> Value.
 
 prepare_retransmit(Packet, SvcName, Peer) ->
 	prepare_request(Packet, SvcName, Peer).
@@ -86,13 +91,16 @@ do_handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Ca
 do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'DER') ->
 	lager:info("SWm DER Rx from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
 	#diameter_caps{origin_host = {OH, _}, origin_realm = {OR, _}} = Caps,
+	#diameter_caps{origin_host = {_, PeerOH}} = Caps,
 	%% The ePDG is the Origin-Host of the request: the peer may be a DRA.
 	#'DER'{'Session-Id' = SessionId,
 	       'Origin-Host' = EpdgOH,
+	       'Origin-Realm' = EpdgOR,
 	       'Auth-Application-Id' = AuthAppId,
 	       'Auth-Request-Type' = AuthReqType,
 	       'User-Name' = UserNameOpt,
 	       'EAP-Payload' = EapPayload} = Req,
+	Epdg = #{origin_host => EpdgOH, origin_realm => EpdgOR, peer => PeerOH},
 	NAI = user_name(UserNameOpt),
 	Imsi = imsi_from_nai(NAI),
 	Apn = service_selection(Req),
@@ -119,7 +127,7 @@ do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps})
 			false ->
 				Result = run_pending(Imsi, dea_auth_resp,
 						     fun() -> aaa_ue_fsm:ev_rx_access_auth_request(Pid,
-								     {swm, s2b, EpdgOH, SessionId, NAI, Apn, PdpTypeNr, EAP, []})
+								     {swm, s2b, Epdg, SessionId, NAI, Apn, PdpTypeNr, EAP, []})
 						     end),
 				Resp = dea_response(SessionId, AuthAppId, AuthReqType, OH, OR, NAI, with_eap_context(Result, EAP, NAI))
 			end
@@ -194,12 +202,12 @@ handle_answer(Packet, Request, SvcName, Peer) ->
 
 do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'RAA') ->
 	lager:info("SWm RAA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
-	#'RAR'{'User-Name' = [NAI]} = Request,
+	#'RAR'{'User-Name' = [NAI], 'Session-Id' = SessionId} = Request,
 	Imsi = imsi_from_nai(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
 		#'RAA'{'Result-Code' = ResultCode} = Msg,
-		aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {swm, ResultCode});
+		aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {swm, SessionId, ResultCode});
 	undefined ->
 		ok
 	end,
@@ -207,11 +215,11 @@ do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName
 
 do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer) when is_record(Msg, 'ASA') ->
 	lager:info("SWm ASA Rx ~p: ~p errors ~p~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
-	#'ASR'{'User-Name' = [NAI]} = Request,
+	#'ASR'{'User-Name' = [NAI], 'Session-Id' = SessionId} = Request,
 	Imsi = imsi_from_nai(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, swm);
+		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, swm, SessionId);
 	undefined ->
 		ok
 	end,
@@ -872,6 +880,59 @@ ue_auth_reject_is_passed_to_fsm_test() ->
 	?assertEqual(?DIAMETER_AUTHORIZATION_REJECTED, RC),
 	receive {fsm_call, Call} -> ?assertEqual({rx_access_auth_failure, "gw;1"}, Call)
 	after 1000 -> ?assert(false)
+	end.
+
+%% Calls of Fun to the UE FSM, which is a fake one.
+with_fake_fsm(Imsi, Fun) ->
+	Test = self(),
+	Fsm = spawn(fun Loop() ->
+		receive {'$gen_call', From, Req} ->
+			gen_statem:reply(From, {error, 5012}),
+			Test ! {fsm_call, Req},
+			Loop()
+		end
+	end),
+	register(aaa_ue_fsm:get_server_name_by_imsi(Imsi), Fsm),
+	try
+		Fun(),
+		receive {fsm_call, Req} -> Req after 500 -> none end
+	after
+		Ref = monitor(process, Fsm),
+		exit(Fsm, kill),
+		receive {'DOWN', Ref, process, Fsm, _} -> ok end
+	end.
+
+answers_are_matched_by_session_id_test() ->
+	Imsi = "311435300070597",
+	NAI = Imsi ++ "@nai.epc.example",
+	Answer = fun(Msg, Req) ->
+		with_fake_fsm(Imsi, fun() -> handle_answer(#diameter_packet{msg = Msg, errors = []}, Req, svc, peer) end)
+	end,
+	?assertEqual({rx_access_abort_session_answer, swm, <<"epdg;1">>},
+		     Answer(#'ASA'{'Session-Id' = <<"epdg;1">>, 'Result-Code' = 5002},
+			    #'ASR'{'Session-Id' = <<"epdg;1">>, 'User-Name' = [NAI]})),
+	?assertEqual({rx_access_reauth_answer, swm, <<"epdg;1">>, 2001},
+		     Answer(#'RAA'{'Session-Id' = <<"epdg;1">>, 'Result-Code' = 2001},
+			    #'RAR'{'Session-Id' = <<"epdg;1">>, 'User-Name' = [NAI]})).
+
+der_tells_the_fsm_the_epdg_test() ->
+	{ok, Swm} = aaa_diameter_swm:start_link(),
+	unlink(Swm),
+	Imsi = "311435300070596",
+	try
+		Caps = #diameter_caps{origin_host = {"aaa", "dra.example"}, origin_realm = {"r", "dra-realm"}},
+		DER = #'DER'{'Session-Id' = "epdg;1", 'Origin-Host' = "epdg.example", 'Origin-Realm' = "example",
+			     'Auth-Application-Id' = 1, 'Auth-Request-Type' = 3, 'User-Name' = ["0" ++ Imsi ++ "@nai.epc.example"],
+			     'EAP-Payload' = term_to_binary(#{})},
+		Call = with_fake_fsm(Imsi, fun() ->
+			{reply, #'DEA'{'Result-Code' = 5012}} =
+				handle_request(#diameter_packet{msg = DER, errors = []}, svc, {peer, Caps})
+		end),
+		?assertEqual(#{origin_host => "epdg.example", origin_realm => "example", peer => "dra.example"},
+			     element(4, Call))
+	after
+		exit(Swm, kill),
+		timer:sleep(50)
 	end.
 
 -endif.

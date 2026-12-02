@@ -196,7 +196,7 @@ do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
 		#'RAA'{'Result-Code' = ResultCode} = Msg,
-		aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {sta, ResultCode});
+		aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {sta, undefined, ResultCode});
 	undefined ->
 		ok
 	end,
@@ -208,7 +208,7 @@ do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName
 	Imsi = imsi_from_nai(NAI),
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, sta);
+		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, sta, undefined);
 	undefined ->
 		ok
 	end,

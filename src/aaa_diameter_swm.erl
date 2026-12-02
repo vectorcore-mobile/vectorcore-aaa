@@ -52,15 +52,15 @@
 
 -export([rx_der_auth_request/4,
 	 rx_der_auth_compl_request/2,
-	 rx_reauth_answer/2,
+	 rx_reauth_answer/3,
 	 rx_auth_request/1,
 	 rx_session_termination_request/2,
-	 rx_abort_session_answer/1]).
+	 rx_abort_session_answer/2]).
 -export([tx_dea_auth_response/2,
 	 tx_dea_auth_compl_response/2,
-	 tx_reauth_request/1,
+	 tx_reauth_request/3,
 	 tx_session_termination_answer/3,
-	 tx_as_request/1]).
+	 tx_as_request/3]).
 
 -define(SERVER, ?MODULE).
 -define(SVC_NAME, vectorcore_aaa_diameter).
@@ -130,14 +130,19 @@ tx_dea_auth_response(Imsi, Result) ->
 tx_dea_auth_compl_response(Imsi, Result) ->
 	_Result = gen_server:call(?SERVER, {dea_auth_compl_resp, Imsi, Result}).
 
-tx_reauth_request(Imsi) ->
-	_Result = gen_server:call(?SERVER, {rar, Imsi}).
+%% RAR and ASR act on an existing SWm session: they carry the Session-Id of its
+%% DER. One request per SWm session (TS 29.273 7.1.2.5, 7.1.2.4).
+%% Epdg: the session's ePDG as seen in its DER, #{origin_host, origin_realm,
+%% peer} (peer: the Diameter connection the DER came in on, the ePDG itself or
+%% a relay/DRA), or undefined if not known.
+tx_reauth_request(SessionId, NAI, Epdg) ->
+	_Result = gen_server:call(?SERVER, {rar, SessionId, NAI, Epdg}).
 
 tx_session_termination_answer(Imsi, SessionId, Result) ->
 	_Result = gen_server:call(?SERVER, {sta, Imsi, SessionId, Result}).
 
-tx_as_request(Imsi) ->
-	_result = gen_server:call(?SERVER, {asr, Imsi}).
+tx_as_request(SessionId, NAI, Epdg) ->
+	_Result = gen_server:call(?SERVER, {asr, SessionId, NAI, Epdg}).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % Rx from emulated SWm wire:
@@ -148,8 +153,8 @@ rx_der_auth_request(Imsi, PdpTypeNr, Apn, EAP) ->
 rx_der_auth_compl_request(Imsi, Apn) ->
 	gen_server:cast(?SERVER, {der_auth_compl_req, Imsi, Apn}).
 
-rx_reauth_answer(Imsi, Result) ->
-	gen_server:cast(?SERVER, {raa, Imsi, Result}).
+rx_reauth_answer(Imsi, SessionId, Result) ->
+	gen_server:cast(?SERVER, {raa, Imsi, SessionId, Result}).
 
 % 3GPP TS 29.273 7.2.2.1.3 Diameter-AA-Request (AAR) Command
 rx_auth_request(Imsi) ->
@@ -158,8 +163,8 @@ rx_auth_request(Imsi) ->
 rx_session_termination_request(Imsi, SessionId) ->
 	gen_server:cast(?SERVER, {str, Imsi, SessionId}).
 
-rx_abort_session_answer(Imsi) ->
-	gen_server:cast(?SERVER, {asa, Imsi}).
+rx_abort_session_answer(Imsi, SessionId) ->
+	gen_server:cast(?SERVER, {asa, Imsi, SessionId}).
 
 %% handle_cast: Rx side
 
@@ -184,9 +189,9 @@ do_handle_cast({der_auth_compl_req, Imsi, Apn}, State) ->
 	end,
 	{noreply, State};
 
-do_handle_cast({raa, Imsi, Result}, State) ->
+do_handle_cast({raa, Imsi, SessionId, Result}, State) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
-	Pid when is_pid(Pid) -> aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {swm, Result});
+	Pid when is_pid(Pid) -> aaa_ue_fsm:ev_rx_access_reauth_answer(Pid, {swm, SessionId, Result});
 	undefined -> ok
 	end,
 	{noreply, State};
@@ -222,10 +227,10 @@ do_handle_cast({str, Imsi, SessionId}, State) ->
 	end,
 	{noreply, State};
 
-do_handle_cast({asa, Imsi}, State) ->
+do_handle_cast({asa, Imsi, SessionId}, State) ->
 	case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
 	Pid when is_pid(Pid) ->
-		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, swm);
+		aaa_ue_fsm:ev_rx_access_abort_session_answer(Pid, swm, SessionId);
 	undefined ->
 		ok
 	end,
@@ -256,14 +261,10 @@ do_handle_call({dea_auth_compl_resp, Imsi, Result}, _From, State) ->
 		       fun() -> ok end),
 	{reply, ok, State};
 
-do_handle_call({rar, Imsi}, _From, State) ->
-	lager:debug("SWm Tx RAR IMSI=~p~n", [Imsi]),
-	SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, dia_swm_origin_host, ?ENV_DEFAULT_ORIG_HOST)),
-	RAR = #'RAR'{'Session-Id' = SessionId,
-		     'Auth-Application-Id' = ?DIAMETER_APP_ID_SWm,
-		     'Re-Auth-Request-Type' = 0,
-		     'User-Name' = [Imsi]},
-	Ret = diameter_call(RAR, State),
+do_handle_call({rar, SessionId, NAI, Epdg}, _From, State) ->
+	lager:debug("SWm Tx RAR SessionId=~p NAI=~p Epdg=~p~n", [SessionId, NAI, Epdg]),
+	Ret = diameter_call(build_rar(SessionId, NAI, Epdg), call_filter(Epdg), State),
+	log_tx_error("RAR", SessionId, Ret),
 	{reply, Ret, State};
 
 do_handle_call({sta, Imsi, SessionId, DiaRC}, _From, State) ->
@@ -271,14 +272,10 @@ do_handle_call({sta, Imsi, SessionId, DiaRC}, _From, State) ->
 		       fun() -> ok end),
 	{reply, ok, State};
 
-do_handle_call({asr, Imsi}, _From, State) ->
-	lager:debug("SWm Tx ASR IMSI=~p~n", [Imsi]),
-	SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, dia_swm_origin_host, ?ENV_DEFAULT_ORIG_HOST)),
-	ASR = #'ASR'{'Session-Id' = SessionId,
-		     'Auth-Application-Id' = ?DIAMETER_APP_ID_SWm,
-		     'User-Name' = [Imsi],
-		     'Auth-Session-State' = [1]},
-	Ret = diameter_call(ASR, State),
+do_handle_call({asr, SessionId, NAI, Epdg}, _From, State) ->
+	lager:debug("SWm Tx ASR SessionId=~p NAI=~p Epdg=~p~n", [SessionId, NAI, Epdg]),
+	Ret = diameter_call(build_asr(SessionId, NAI, Epdg), call_filter(Epdg), State),
+	log_tx_error("ASR", SessionId, Ret),
 	{reply, Ret, State};
 
 do_handle_call({register_pending, Imsi, Kind, Pid}, _From, State) ->
@@ -319,6 +316,78 @@ notify_pending(State, Kind, Imsi, Msg, Fallback) ->
 		Fallback()
 	end.
 
-diameter_call(Msg, State) ->
-	diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, [{timeout, State#swm_state.tx_timeout},
+%% Destination-Host/-Realm: the ePDG (the DER's Origin-Host/-Realm). Left
+%% undefined when not known; prepare_request then uses the picked peer.
+build_rar(SessionId, NAI, Epdg) ->
+	#'RAR'{'Session-Id' = SessionId,
+	       'Destination-Host' = epdg_field(origin_host, Epdg),
+	       'Destination-Realm' = epdg_field(origin_realm, Epdg),
+	       'Auth-Application-Id' = ?DIAMETER_APP_ID_SWm,
+	       'Re-Auth-Request-Type' = 0,
+	       'User-Name' = [NAI]}.
+
+build_asr(SessionId, NAI, Epdg) ->
+	#'ASR'{'Session-Id' = SessionId,
+	       'Destination-Host' = epdg_field(origin_host, Epdg),
+	       'Destination-Realm' = epdg_field(origin_realm, Epdg),
+	       'Auth-Application-Id' = ?DIAMETER_APP_ID_SWm,
+	       'User-Name' = [NAI],
+	       'Auth-Session-State' = [1]}.
+
+epdg_field(Key, #{} = Epdg) -> maps:get(Key, Epdg, undefined);
+epdg_field(_Key, _) -> undefined.
+
+%% Send over the connection the session's DER came in on.
+call_filter(#{peer := Peer}) when Peer =/= undefined -> [{filter, {host, Peer}}];
+call_filter(_) -> [].
+
+log_tx_error(Name, SessionId, {error, Err}) ->
+	lager:error("SWm ~s not sent session_id=~p: ~p~n", [Name, SessionId, aaa_log:safe(Err)]);
+log_tx_error(_Name, _SessionId, _Ret) ->
+	ok.
+
+diameter_call(Msg, Opts, State) ->
+	diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, Opts ++ [{timeout, State#swm_state.tx_timeout},
 						   detach]).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("diameter/include/diameter.hrl").
+
+epdg() ->
+	#{origin_host => "epdg1.epc.example", origin_realm => "epc.example", peer => <<"dra.epc.example">>}.
+
+rar_and_asr_use_the_session_and_its_epdg_test() ->
+	NAI = "311435300070580@nai.epc.example",
+	?assertMatch(#'RAR'{'Session-Id' = <<"epdg;1">>, 'User-Name' = [NAI],
+			    'Destination-Host' = "epdg1.epc.example", 'Destination-Realm' = "epc.example"},
+		     build_rar(<<"epdg;1">>, NAI, epdg())),
+	?assertMatch(#'ASR'{'Session-Id' = <<"epdg;1">>, 'User-Name' = [NAI],
+			    'Destination-Host' = "epdg1.epc.example", 'Destination-Realm' = "epc.example"},
+		     build_asr(<<"epdg;1">>, NAI, epdg())),
+	?assertMatch(#'ASR'{'Destination-Host' = undefined, 'Destination-Realm' = undefined},
+		     build_asr(<<"epdg;1">>, NAI, undefined)).
+
+rar_and_asr_go_over_the_der_connection_test() ->
+	?assertEqual([{filter, {host, <<"dra.epc.example">>}}], call_filter(epdg())),
+	?assertEqual([], call_filter(undefined)).
+
+%% The real messages can be encoded.
+rar_and_asr_encode_test() ->
+	[begin
+		Msg = Build(<<"epdg;1">>, "311435300070580@nai.epc.example", epdg()),
+		{send, Sent} = aaa_diameter_swm_cb:prepare_request(#diameter_packet{msg = Msg}, svc, {peer, caps()}),
+		#diameter_packet{bin = Bin} =
+			diameter_codec:encode(?DIAMETER_DICT_SWm,
+					      #diameter_packet{header = #diameter_header{version = 1, end_to_end_id = 1,
+										   hop_by_hop_id = 1},
+							       msg = Sent}),
+		?assertMatch({_, _}, binary:match(Bin, <<"epdg1.epc.example">>)),
+		?assertEqual(nomatch, binary:match(Bin, <<"dra.epc.example">>))
+	 end || Build <- [fun build_rar/3, fun build_asr/3]].
+
+caps() ->
+	#diameter_caps{origin_host = {"aaa.epc.example", "dra.epc.example"},
+		       origin_realm = {"epc.example", "dra-realm"}}.
+
+-endif.

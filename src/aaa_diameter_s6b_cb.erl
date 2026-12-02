@@ -195,6 +195,8 @@ handle_request(#diameter_packet{msg = Req, errors = Errors}, _SvcName, {_, Caps}
                 {sta, DiaRC} ->
                     ResultCode = DiaRC#epdg_dia_rc.result_code,
                     lager:debug("Rx STA with ResultCode=~p~n", [ResultCode])
+            after 30000 ->
+                    ResultCode = ?DIAMETER_UNABLE_TO_COMPLY
             end;
         {ok, DiaRC} ->
             ResultCode = DiaRC#epdg_dia_rc.result_code;
