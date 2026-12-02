@@ -66,7 +66,9 @@
 -define(TIMEOUT_VAL_WAIT_SWm_ANSWER, 10000).
 -define(TIMEOUT_VAL_WAIT_S6b_AAR_AUTH, 30000).
 %% A login whose UE does not answer the EAP challenge within this time is abandoned.
+%% A failed deregistration is tried again after the same time.
 -define(TIMEOUT_VAL_LOGIN_ABANDONED, 60000).
+-define(DEREG_MAX_RETRIES, 3).
 -define(EAP_CODE_RESPONSE, 2).
 -define(EAP_TYPE_AKA, 23).
 -define(EAP_TYPE_AKA_PRIME, 50).
@@ -90,7 +92,9 @@
 	        %% SAR USER_DEREGISTRATION is due if the login in progress does not
 	        %% succeed: the last session ended meanwhile, or the HSS registered
 	        %% the user for a login that the AAA then rejected.
+	        %% Also while a failed SAR USER_DEREGISTRATION waits to be sent again.
 	        dereg_due = false          :: boolean(),
+	        dereg_retries = 0          :: non_neg_integer(),
 	        access_auth_identity        :: binary() | undefined,
 	        access_auth_tuple          :: #epdg_auth_tuple{} | undefined,
 	        access_auth_keying_material = #{} :: map(),
@@ -321,7 +325,7 @@ sta_access_authenticated(Data) ->
 
 %% The access is authenticated and authorized: the login succeeded.
 login_succeeded(Data) ->
-        add_access_session(Data#ue_fsm_data{dereg_due = false}).
+        add_access_session(Data#ue_fsm_data{dereg_due = false, dereg_retries = 0}).
 
 same_session(_SessionId, undefined) ->
         false;
@@ -342,21 +346,61 @@ login_failed(Data, Actions) ->
         {true, _} ->
                 {next_state, state_authenticated, Data1#ue_fsm_data{dereg_due = false}, Actions};
         {false, true} ->
-                lager:info("ue_fsm imsi=~p login not successful and no session left, deregistering~n",
+                lager:info("ue_fsm imsi=~p no login in progress and no session left, deregistering~n",
                            [Data1#ue_fsm_data.imsi]),
-                case aaa_diameter_swx:server_assignment_request(Data1#ue_fsm_data.imsi,
-                                                                ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
-                                                                Data1#ue_fsm_data.apn, []) of
+                case tx_deregistration(Data1) of
                 ok ->   {next_state, state_authenticated_wait_swx_saa,
                          Data1#ue_fsm_data{dereg_due = false}, Actions};
-                {error, Err} ->
-                        lager:error("ue_fsm imsi=~p SAR USER_DEREGISTRATION not sent: ~p~n",
-                                    [Data1#ue_fsm_data.imsi, Err]),
-                        {next_state, state_new, Data1, Actions}
+                {error, _Err} ->
+                        Data2 = retry_deregistration(Data1),
+                        %% state_new may already be the current state: its enter
+                        %% call, which starts the timer, is not made then
+                        Timer = [{state_timeout, ?TIMEOUT_VAL_LOGIN_ABANDONED, login_abandoned}
+                                 || Data2#ue_fsm_data.dereg_due],
+                        {next_state, state_new, Data2, Actions ++ Timer}
                 end;
         {false, false} ->
                 {next_state, state_new, Data1, Actions}
         end.
+
+tx_deregistration(#ue_fsm_data{imsi = Imsi, apn = Apn}) ->
+        case aaa_diameter_swx:server_assignment_request(Imsi,
+                                                        ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
+                                                        Apn, []) of
+        ok ->   ok;
+        {error, Err} -> %% e.g. no connection to the HSS
+                lager:error("ue_fsm imsi=~p SAR USER_DEREGISTRATION not sent: ~p~n", [Imsi, Err]),
+                {error, Err}
+        end.
+
+%% The SAR USER_DEREGISTRATION could not be sent or failed for now. state_new
+%% tries again later, unless a new login succeeds before.
+retry_deregistration(#ue_fsm_data{dereg_retries = Retries} = Data) when Retries < ?DEREG_MAX_RETRIES ->
+        Data#ue_fsm_data{dereg_due = true, dereg_retries = Retries + 1};
+retry_deregistration(Data) ->
+        lager:error("ue_fsm imsi=~p deregistration failed, giving up: the HSS still has the user registered~n",
+                    [Data#ue_fsm_data.imsi]),
+        Data#ue_fsm_data{dereg_due = false, dereg_retries = 0}.
+
+%% Result of the SAR USER_DEREGISTRATION.
+deregistration_result({error, _SAType, SwxDiaRC}, Data) ->
+        case temporary_swx_error(SwxDiaRC) of
+        true ->
+                retry_deregistration(Data);
+        false ->
+                log_swx_rejection(Data, "SAR USER_DEREGISTRATION", SwxDiaRC, SwxDiaRC),
+                Data#ue_fsm_data{dereg_due = false, dereg_retries = 0}
+        end;
+deregistration_result({ok, _SAType, _ResInfo}, Data) ->
+        Data#ue_fsm_data{dereg_due = false, dereg_retries = 0}.
+
+%% No answer (reported as UNABLE_TO_COMPLY), UNABLE_TO_COMPLY,
+%% UNABLE_TO_DELIVER, TOO_BUSY and all transient failures (4xxx).
+temporary_swx_error(#epdg_dia_rc{vendor_id = undefined, result_code = RC})
+                when RC =:= 5012; RC =:= 3002; RC =:= 3004 ->
+        true;
+temporary_swx_error(#epdg_dia_rc{result_code = RC}) ->
+        RC >= 4000 andalso RC < 5000.
 
 %% A session ended during a login. If it was the last one, the deregistration
 %% waits for the result of the login: the HSS would remove this AAA from the
@@ -497,8 +541,8 @@ handle_swx_ppr_state_new(N3UAopt, Data) ->
         end,
         Data1.
 
-%% An access STR ended a session: Data is with it, Data1 without it.
-release_access_session(From, AccessIf, SessionId, Data, Data1) ->
+%% An access STR ended a session: Data1 is without it.
+release_access_session(From, AccessIf, SessionId, Data1) ->
         case any_sess_active(Data1) of
         true -> %% Other sessions are still active, no need to send SAR Type=USER_DEREGISTRATION
                 lager:info("ue_fsm state_authenticated event=rx_access_session_termination session_id=~p: "
@@ -507,14 +551,12 @@ release_access_session(From, AccessIf, SessionId, Data, Data1) ->
                             Data1#ue_fsm_data.access_sess_active, map_size(Data1#ue_fsm_data.s6b_sessions)]),
                 {keep_state, Data1, [{reply,From,{ok, 2001}}]};
         false -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
-                case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
-                                                                ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
-                                                                Data#ue_fsm_data.apn, []) of
+                case tx_deregistration(Data1) of
                 ok ->   Data2 = Data1#ue_fsm_data{str_pending = {AccessIf, SessionId}},
                         {next_state, state_authenticated_wait_swx_saa, Data2, [{reply,From,ok}]};
-                {error, _Err} -> %% SAR not sent: the session is kept
-                        DiaRC = 5002, %% UNKNOWN_SESSION_ID
-                        {keep_state, Data, [{reply,From,{error, DiaRC}}]}
+                {error, _Err} -> %% SAR not sent: the session has ended all the same
+                        DiaRC = 5012, %% UNABLE_TO_COMPLY
+                        {next_state, state_new, retry_deregistration(Data1), [{reply,From,{error, DiaRC}}]}
                 end
         end.
 
@@ -856,7 +898,8 @@ state_new(enter, _OldState, Data) ->
         end;
 
 state_new(state_timeout, login_abandoned, Data) ->
-        lager:info("ue_fsm state_new imsi=~p login abandoned~n", [Data#ue_fsm_data.imsi]),
+        lager:info("ue_fsm state_new imsi=~p login abandoned or deregistration to be sent again~n",
+                   [Data#ue_fsm_data.imsi]),
         login_failed(Data, []);
 
 state_new({call, From}, {rx_access_auth_request, AccessIf, AccessType, GatewayHost,
@@ -1120,7 +1163,7 @@ state_authenticated({call, From}, {rx_access_session_termination, AccessIf, Sess
                 DiaRC = 5002, %% UNKNOWN_SESSION_ID
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]};
         {ok, Data1} ->
-                release_access_session(From, AccessIf, SessionId, Data, Data1)
+                release_access_session(From, AccessIf, SessionId, Data1)
         end;
 
 %% TS 29.273 9.1.2.3.3: release only the S6b session named by the STR.
@@ -1141,14 +1184,12 @@ state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) -
                         DiaRC = #epdg_dia_rc{result_code = 2001}, %% SUCCESS
                         {keep_state, Data1, [{reply,From,{ok, DiaRC}}]};
                 false -> %% All sessions will now be gone, trigger SAR Type=USER_DEREGISTRATION
-                        case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi,
-                                                                        ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION',
-                                                                        Data#ue_fsm_data.apn, []) of
+                        case tx_deregistration(Data1) of
                         ok ->   Data2 = Data1#ue_fsm_data{s6b_resp_pid = Pid},
                                 {next_state, state_authenticated_wait_swx_saa, Data2, [{reply,From,ok}]};
-                        {error, _Err} ->
-                                DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
-                                {keep_state, Data1, [{reply,From,{error, DiaRC}}]}
+                        {error, _Err} -> %% SAR not sent: the session has ended all the same
+                                DiaRC = 5012, %% UNABLE_TO_COMPLY
+                                {next_state, state_new, retry_deregistration(Data1), [{reply,From,{error, DiaRC}}]}
                         end
                 end
         end;
@@ -1229,14 +1270,15 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                             end,
                 {next_state, NextState, handle_pgw_update_saa(Result, Data), [{reply,From,ok}]};
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_USER_DEREGISTRATION' ->
+                Data0 = deregistration_result(Result, Data),
                 case Data#ue_fsm_data.s6b_resp_pid of
                 undefined -> %% SWm or STa initiated
                         tx_access_session_termination_answer(Data, DiaRC),
-                        Data1 = Data#ue_fsm_data{str_pending = undefined},
+                        Data1 = Data0#ue_fsm_data{str_pending = undefined},
                         {next_state, state_new, Data1, [{reply,From,ok}]};
                 _ -> %% S6b initiated
                         aaa_diameter_s6b:tx_st_answer(Data#ue_fsm_data.s6b_resp_pid, DiaRC),
-                        Data1 = Data#ue_fsm_data{s6b_resp_pid = undefined},
+                        Data1 = Data0#ue_fsm_data{s6b_resp_pid = undefined},
                         {next_state, state_new, Data1, [{reply,From,ok}]}
                 end
         end;
@@ -2737,5 +2779,109 @@ login_rejected_by_hss_does_not_deregister_test() ->
                 ?assertMatch({dea_auth_resp, _, {error, _}}, expect_swm_call()),
                 ?assertEqual(no_swx_call, expect_swx_call())
         end) end).
+
+%% Failed deregistrations.
+dereg_saa(Result, Data) ->
+        From = {self(), make_ref()},
+        {next_state, state_new, Data1, [{reply, From, ok}]} =
+                state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data),
+        Data1.
+
+dereg_error(VendorId, RC) ->
+        {error, 5, #epdg_dia_rc{vendor_id = VendorId, result_code = RC}}.
+
+temporary_dereg_failure_is_retried_then_given_up_test() ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                {_, {next_state, state_authenticated_wait_swx_saa, Data0, _}} =
+                        swm_str("epdg;1", swm_data(#{<<"epdg;1">> => swm_session("ims")})),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call()),
+                Data1 = dereg_saa(dereg_error(undefined, 5012), Data0),
+                ?assertMatch({sta, _, "epdg;1", #epdg_dia_rc{result_code = 5012}}, expect_swm_call()),
+                Last = lists:foldl(
+                  fun(_, Data) ->
+                        ?assertEqual(true, Data#ue_fsm_data.dereg_due),
+                        ?assertMatch({keep_state, _, {state_timeout, _, login_abandoned}},
+                                     state_new(enter, state_authenticated_wait_swx_saa, Data)),
+                        {next_state, state_authenticated_wait_swx_saa, Sent, []} =
+                                state_new(state_timeout, login_abandoned, Data),
+                        ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call()),
+                        dereg_saa(dereg_error(undefined, 5012), Sent)
+                  end, Data1, lists:seq(1, ?DEREG_MAX_RETRIES)),
+                ?assertEqual(false, Last#ue_fsm_data.dereg_due),
+                ?assertEqual({keep_state, Last}, state_new(enter, state_authenticated_wait_swx_saa, Last)),
+                ?assertEqual(no_swm_call, expect_swm_call()) %% the STR was answered once
+        end) end).
+
+dereg_retry_success_test() ->
+        Data = (swm_data(#{}))#ue_fsm_data{dereg_retries = 2},
+        Data1 = dereg_saa({ok, 5, #{}}, Data),
+        ?assertMatch(#ue_fsm_data{dereg_due = false, dereg_retries = 0}, Data1).
+
+final_dereg_refusal_is_not_retried_test() ->
+        [?assertMatch(#ue_fsm_data{dereg_due = false, dereg_retries = 0},
+                      dereg_saa(dereg_error(Vendor, RC), swm_data(#{})))
+         || {Vendor, RC} <- [{10415, 5005}, {10415, 5001}, {10415, 5012}, {undefined, 5003}]].
+
+temporary_dereg_errors_test() ->
+        [?assertMatch(#ue_fsm_data{dereg_due = true},
+                      dereg_saa(dereg_error(Vendor, RC), swm_data(#{})))
+         || {Vendor, RC} <- [{undefined, 5012}, {undefined, 3002}, {undefined, 3004},
+                             {undefined, 4001}, {10415, 4181}]].
+
+failed_dereg_of_s6b_str_is_retried_test() ->
+        Data = (swm_data(#{}))#ue_fsm_data{s6b_resp_pid = self()},
+        ?assertMatch(#ue_fsm_data{dereg_due = true, s6b_resp_pid = undefined},
+                     dereg_saa(dereg_error(undefined, 5012), Data)),
+        receive {sta, #epdg_dia_rc{result_code = 5012}} -> ok after 1000 -> ?assert(false) end.
+
+%% No connection to the HSS: the SAR cannot be sent.
+with_unconnected_swx(Fun) ->
+        Fake = spawn(fun Loop() ->
+                receive {'$gen_call', From, _} -> gen_server:reply(From, {error, no_connection}), Loop();
+                        stop -> ok
+                end
+        end),
+        true = register(aaa_diameter_swx, Fake),
+        try Fun() after unregister(aaa_diameter_swx), Fake ! stop end.
+
+dereg_not_sent_is_retried_test() ->
+        with_unconnected_swx(fun() ->
+                {From, Result} = swm_str("epdg;1", swm_data(#{<<"epdg;1">> => swm_session("ims")})),
+                ?assertMatch({next_state, state_new, #ue_fsm_data{dereg_due = true, swm_sessions = S},
+                              [{reply, From, {error, 5012}}]} when S =:= #{}, Result),
+                S6bData = (two_s6b_sessions_data())#ue_fsm_data{s6b_sessions = #{"s6b;1" => ims_session()}},
+                ?assertMatch({next_state, state_new, #ue_fsm_data{dereg_due = true, s6b_sessions = S},
+                              [{reply, From, {error, 5012}}]} when S =:= #{},
+                             state_authenticated({call, From}, {rx_s6b_str, "s6b;1"}, S6bData)),
+                %% not sent at a retry either: the timer runs again, until given up
+                Retry = (swm_data(#{}))#ue_fsm_data{dereg_due = true, dereg_retries = 1},
+                ?assertMatch({next_state, state_new, #ue_fsm_data{dereg_due = true, dereg_retries = 2},
+                              [{state_timeout, _, login_abandoned}]},
+                             state_new(state_timeout, login_abandoned, Retry)),
+                ?assertMatch({next_state, state_new, #ue_fsm_data{dereg_due = false}, []},
+                             state_new(state_timeout, login_abandoned,
+                                       Retry#ue_fsm_data{dereg_retries = ?DEREG_MAX_RETRIES}))
+        end).
+
+%% The real FSM: a login during the retries stops them if it succeeds.
+login_stops_dereg_retries_test() ->
+        with_login_fsm(fun(Pid) ->
+                last_str(Pid),
+                ok = challenge_response(Pid), %% rejected: deregistration
+                ?assertMatch({dea_auth_resp, _, {error, 5003}}, expect_swm_call()),
+                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call()),
+                ok = ev_rx_swx_saa(Pid, dereg_error(undefined, 5012)),
+                {state_new, #ue_fsm_data{dereg_due = true}} = sys:get_state(Pid),
+                ok = login_challenge(Pid),
+                {state_new, #ue_fsm_data{dereg_due = true}} = sys:get_state(Pid),
+                sys:replace_state(Pid, fun({_, D}) ->
+                        {state_wait_swx_saa, D#ue_fsm_data{access_session_id = "epdg;2", access_auth_tuple = undefined,
+                                                            access_auth_keying_material = #{eap_msk => <<1:512>>}}}
+                end),
+                ok = ev_rx_swx_saa(Pid, {ok, 1, #{non_3gpp_user_data => non_3gpp_user_data()}}),
+                ?assertMatch({dea_auth_resp, _, {ok, _}}, expect_swm_call()),
+                {state_authenticated, #ue_fsm_data{dereg_due = false, dereg_retries = 0}} = sys:get_state(Pid),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end).
 
 -endif.
