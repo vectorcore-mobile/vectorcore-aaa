@@ -40,10 +40,11 @@
 -include("conv.hrl").
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+-export([log/2]).
 -endif.
 
 -export([start/1, stop/1]).
--export([init/1,callback_mode/0,terminate/3]).
+-export([init/1,callback_mode/0, handle_event/4, format_status/1,terminate/3]).
 -export([get_server_name_by_imsi/1, get_pid_by_imsi/1]).
 -export([usable_mip6_agent_info/1]).
 -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
@@ -118,7 +119,8 @@ get_pid_by_imsi(Imsi) ->
 start(Imsi) ->
         ServerName = get_server_name_by_imsi(Imsi),
         lager:info("ue_fsm start_link(~p)~n", [ServerName]),
-        gen_statem:start({local, ServerName}, ?MODULE, Imsi, [{debug, [trace]}]).
+        %% No {debug, [trace]}: it prints every event, with the keys in it.
+        gen_statem:start({local, ServerName}, ?MODULE, Imsi, []).
 
 stop(SrvRef) ->
         try
@@ -264,7 +266,7 @@ ev_rx_s6b_aar(Pid, {SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVector
         end.
 
 ev_rx_s6b_raa(Pid, Result) ->
-        lager:info("ue_fsm ev_rx_s6b_raa: ~p~n", [Result]),
+        lager:info("ue_fsm ev_rx_s6b_raa: ~p~n", [aaa_log:safe(Result)]),
         try
                 gen_statem:call(Pid, {rx_s6b_raa, Result})
         catch
@@ -273,7 +275,7 @@ ev_rx_s6b_raa(Pid, Result) ->
         end.
 
 ev_rx_s6b_asa(Pid, {SessionId, Result}) ->
-        lager:info("ue_fsm ev_rx_s6b_asa: ~p ~p~n", [SessionId, Result]),
+        lager:info("ue_fsm ev_rx_s6b_asa: ~p ~p~n", [SessionId, aaa_log:safe(Result)]),
         try
                 gen_statem:call(Pid, {rx_s6b_asa, SessionId, Result})
         catch
@@ -300,7 +302,7 @@ tx_access_auth_response(#ue_fsm_data{access_if = sta, imsi = Imsi}, Result) ->
         aaa_diameter_sta:tx_dea_auth_response(Imsi, Result);
 tx_access_auth_response(Data, Result) ->
         lager:error("No access auth response sender for access_if=~p result=~p~n",
-                    [Data#ue_fsm_data.access_if, Result]),
+                    [Data#ue_fsm_data.access_if, aaa_log:safe(Result)]),
         {error, unsupported_access_if}.
 
 access_auth_response_result(#ue_fsm_data{access_auth_final = true}, {ok, _AuthTuples}) ->
@@ -369,7 +371,7 @@ tx_deregistration(#ue_fsm_data{imsi = Imsi, apn = Apn}) ->
                                                         Apn, []) of
         ok ->   ok;
         {error, Err} -> %% e.g. no connection to the HSS
-                lager:error("ue_fsm imsi=~p SAR USER_DEREGISTRATION not sent: ~p~n", [Imsi, Err]),
+                lager:error("ue_fsm imsi=~p SAR USER_DEREGISTRATION not sent: ~p~n", [Imsi, aaa_log:safe(Err)]),
                 {error, Err}
         end.
 
@@ -449,7 +451,7 @@ tx_access_auth_complete_response(#ue_fsm_data{access_if = sta, imsi = Imsi}, Res
         aaa_diameter_sta:tx_dea_auth_compl_response(Imsi, Result);
 tx_access_auth_complete_response(Data, Result) ->
         lager:error("No access auth complete response sender for access_if=~p result=~p~n",
-                    [Data#ue_fsm_data.access_if, Result]),
+                    [Data#ue_fsm_data.access_if, aaa_log:safe(Result)]),
         {error, unsupported_access_if}.
 
 %% Answer the request waiting for the SAR REGISTRATION of a rejected login.
@@ -473,11 +475,11 @@ tx_access_session_termination_answer(#ue_fsm_data{str_pending = {swm, SessionId}
 tx_access_session_termination_answer(#ue_fsm_data{str_pending = {sta, _SessionId}, imsi = Imsi}, DiaRC) ->
         aaa_diameter_sta:tx_session_termination_answer(Imsi, DiaRC);
 tx_access_session_termination_answer(#ue_fsm_data{str_pending = undefined, imsi = Imsi}, DiaRC) ->
-        lager:info("ue_fsm imsi=~p deregistration after a login that did not succeed, result=~p~n", [Imsi, DiaRC]),
+        lager:info("ue_fsm imsi=~p deregistration after a login that did not succeed, result=~p~n", [Imsi, aaa_log:safe(DiaRC)]),
         ok;
 tx_access_session_termination_answer(Data, DiaRC) ->
         lager:error("No access termination answer sender for str_pending=~p dia_rc=~p~n",
-                    [Data#ue_fsm_data.str_pending, DiaRC]),
+                    [Data#ue_fsm_data.str_pending, aaa_log:safe(DiaRC)]),
         {error, unsupported_access_if}.
 
 tx_access_abort_session_request(#ue_fsm_data{access_if = swm, imsi = Imsi}) ->
@@ -751,9 +753,9 @@ log_swm_authz_failure(#ue_fsm_data{imsi = Imsi, apn = Apn}, Reason) ->
 		lager:error("SWm authorization failed: APN AMBR missing "
 		            "IMSI=~p APN=~p reason=missing_apn_ambr~n", [Imsi, Apn]);
 	_ ->
-		lager:error("SWm authorization failed IMSI=~p APN=~p reason=~p~n", [Imsi, Apn, Reason])
+		lager:error("SWm authorization failed IMSI=~p APN=~p reason=~p~n", [Imsi, Apn, aaa_log:safe(Reason)])
 	end,
-	lager:error("SWm DEA success blocked reason=~p~n", [Reason]).
+	lager:error("SWm DEA success blocked reason=~p~n", [aaa_log:safe(Reason)]).
 
 swm_success_with_authz(Data, ResInfo) ->
 	log_subscriber_profile_received(Data, ResInfo),
@@ -876,14 +878,30 @@ handle_eap_aka_challenge_response(From, _AccessIf, _AccessType, _GatewayHost,
 
 init(Imsi) ->
         lager:info("ue_fsm init(~p)~n", [Imsi]),
+        %% No messages in crash reports: they carry key material.
+        process_flag(sensitive, true),
         Data = #ue_fsm_data{imsi = Imsi},
         {ok, state_new, Data}.
 
 callback_mode() ->
-        [state_functions, state_enter].
+        [handle_event_function, state_enter].
+
+%% Calls the function of the current state. A crash report prints the exception
+%% with the arguments of the failed function: no key material there.
+handle_event(EventType, Event, State, Data) ->
+        try
+                ?MODULE:State(EventType, Event, Data)
+        catch
+        Class:Reason:Stacktrace ->
+                erlang:raise(Class, aaa_log:safe(Reason), aaa_log:safe(Stacktrace))
+        end.
+
+%% Crash reports and sys:get_status/1.
+format_status(Status) ->
+        maps:map(fun(_Key, Value) -> aaa_log:safe(Value) end, Status).
 
 terminate(Reason, State, Data) ->
-        lager:info("terminating ~p with reason ~p state=~p, ~p~n", [?MODULE, Reason, State, Data]),
+        lager:info("terminating ~p with reason ~p state=~p, ~p~n", [?MODULE, aaa_log:safe(Reason), State, aaa_log:safe(Data)]),
         ok.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -905,7 +923,7 @@ state_new(state_timeout, login_abandoned, Data) ->
 state_new({call, From}, {rx_access_auth_request, AccessIf, AccessType, GatewayHost,
 	                         SessionId, NAI, Apn, PdpTypeNr, EAP, _ExtraAVPs}, Data) ->
 	        lager:info("ue_fsm state_new event=rx_access_auth_request access_if=~p access_type=~p apn=~p, ~p~n",
-	                   [AccessIf, AccessType, Apn, Data]),
+	                   [AccessIf, AccessType, Apn, aaa_log:safe(Data)]),
 	        case maps:find(authorization, EAP) of
 	        {ok, Authorization} when is_binary(Authorization) -> Authorization;
 	        error -> Authorization = []
@@ -955,7 +973,7 @@ state_new({call, From}, {rx_access_auth_failure, SessionId}, Data) ->
 
 state_new({call, From}, {rx_access_auth_complete, AccessIf, Apn, _Result}, Data) ->
         lager:info("ue_fsm state_new event=rx_access_auth_complete access_if=~p apn=~p, ~p~n",
-                   [AccessIf, Apn, Data]),
+                   [AccessIf, Apn, aaa_log:safe(Data)]),
         Data1 = Data#ue_fsm_data{access_if = AccessIf, apn = Apn},
         case aaa_diameter_swx:server_assignment_request(Data#ue_fsm_data.imsi, 1, Apn, []) of
         ok -> {next_state, state_wait_swx_saa, Data1, [{reply,From,ok}]};
@@ -963,7 +981,7 @@ state_new({call, From}, {rx_access_auth_complete, AccessIf, Apn, _Result}, Data)
         end;
 
 state_new({call, From}, {rx_s6b_aar, _SessionId, _NAI, _Apn, _AgentInfoOpt, _VNIOpt, _Mip6FeatureVectorOpt, _Pgw}, #ue_fsm_data{access_if = undefined} = Data) ->
-        lager:info("ue_fsm state_new event=rx_s6b_aar without active access auth, ~p~n", [Data]),
+        lager:info("ue_fsm state_new event=rx_s6b_aar without active access auth, ~p~n", [aaa_log:safe(Data)]),
         DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
         {keep_state, Data, [{reply,From,{error, DiaRC}}]};
 
@@ -971,12 +989,12 @@ state_new({call, _From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt
           #ue_fsm_data{access_sess_active = false, swm_sessions = SwmSessions} = Data)
                 when map_size(SwmSessions) =:= 0 ->
         lager:info("ue_fsm state_new event=rx_s6b_aar postponed until access auth completes SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, aaa_log:safe(Data)]),
         {keep_state, Data, [postpone]};
 
 state_new({call, From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Pgw}, Data) ->
         lager:info("ue_fsm state_new event=rx_s6b_aar after access auth completed SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, aaa_log:safe(Data)]),
         handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Pgw, Data);
 
 %% S6b sessions can still exist here while the access is re-authenticated
@@ -985,12 +1003,12 @@ state_new({call, From}, {rx_s6b_str, SessionId}, Data) ->
         case maps:take(SessionId, Data#ue_fsm_data.s6b_sessions) of
         {Session, Rest} ->
                 lager:info("ue_fsm state_new event=rx_s6b_str SessionId=~p apn=~p: S6b session released, ~p~n",
-                           [SessionId, maps:get(apn, Session), Data]),
+                           [SessionId, maps:get(apn, Session), aaa_log:safe(Data)]),
                 {keep_state, session_ended_during_login(Data#ue_fsm_data{s6b_sessions = Rest}),
                  [{reply,From,{ok, #epdg_dia_rc{result_code = 2001}}}]};
         error ->
                 lager:info("ue_fsm state_new event=rx_s6b_str SessionId=~p without active S6b session, ~p~n",
-                           [SessionId, Data]),
+                           [SessionId, aaa_log:safe(Data)]),
                 DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
                 {keep_state, Data, [{reply,From,{error, DiaRC}}]}
         end;
@@ -1004,7 +1022,7 @@ state_new({call, From}, {rx_access_session_termination, swm, SessionId}, Data) -
                 {keep_state, session_ended_during_login(Data1), [{reply,From,{ok, 2001}}]};
         error ->
                 lager:info("ue_fsm state_new event=rx_access_session_termination access_if=swm session_id=~p "
-                           "without active SWm session, ~p~n", [SessionId, Data]),
+                           "without active SWm session, ~p~n", [SessionId, aaa_log:safe(Data)]),
                 {keep_state, Data, [{reply,From,{error, 5002}}]} %% UNKNOWN_SESSION_ID
         end;
 
@@ -1013,7 +1031,7 @@ state_new({call, From}, {rx_access_session_termination, swm, SessionId}, Data) -
 %% deregistration): there is no access session left to terminate.
 state_new({call, From}, {rx_access_session_termination, AccessIf, _SessionId}, Data) ->
         lager:info("ue_fsm state_new event=rx_access_session_termination access_if=~p without active access session, ~p~n",
-                   [AccessIf, Data]),
+                   [AccessIf, aaa_log:safe(Data)]),
         {keep_state, Data, [{reply,From,{error, 5002}}]}; %% UNKNOWN_SESSION_ID
 
 %% Sessions can still be active here while a new login is in progress: they are
@@ -1029,10 +1047,10 @@ state_new(internal, {rx_swx_ppr, N3UAopt}, Data) ->
 
 %% Answers to re-authorizations of active sessions, as in state_authenticated.
 state_new({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
-        lager:info("ue_fsm state_new event=rx_access_reauth_answer access_if=~p result=~p~n", [AccessIf, Result]),
+        lager:info("ue_fsm state_new event=rx_access_reauth_answer access_if=~p result=~p~n", [AccessIf, aaa_log:safe(Result)]),
         {keep_state, Data, [{reply,From,ok}]};
 state_new({call, From}, {rx_s6b_raa, Result}, Data) ->
-        lager:info("ue_fsm state_new event=rx_s6b_raa ~p~n", [Result]),
+        lager:info("ue_fsm state_new event=rx_s6b_raa ~p~n", [aaa_log:safe(Result)]),
         {keep_state, Data, [{reply,From,ok}]};
 state_new({call, From}, {rx_access_auth_request_cmd, AccessIf}, Data) ->
         lager:info("ue_fsm state_new event=rx_access_auth_request_cmd access_if=~p~n", [AccessIf]),
@@ -1043,7 +1061,7 @@ state_new({call, From}, {rx_access_auth_request_cmd, AccessIf}, Data) ->
         {keep_state, Data, [{reply,From,Reply}]};
 
 state_new({call, From}, rx_swx_rtr, Data) ->
-        lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [Data]),
+        lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
         handle_swx_rtr_during_login(From, Data, fun() -> ok end).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -1054,7 +1072,7 @@ state_wait_swx_maa(enter, _OldState, Data) ->
         {keep_state, Data};
 
 state_wait_swx_maa({call, From}, {rx_swx_maa, Result}, Data) ->
-        lager:info("ue_fsm state_wait_swx_maa event=rx_swx_maa, ~p~n", [Data]),
+        lager:info("ue_fsm state_wait_swx_maa event=rx_swx_maa, ~p~n", [aaa_log:safe(Data)]),
 	        AccessResult = access_auth_response_result(Data, Result),
 	        tx_access_auth_response(Data, AccessResult),
 	        Data1 = remember_access_auth_tuple(finalize_access_auth(Data, Result), Result),
@@ -1074,11 +1092,11 @@ state_wait_swx_maa({call, From}, {rx_swx_maa, Result}, Data) ->
 
 state_wait_swx_maa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt, _Pgw}, Data) ->
         lager:info("ue_fsm state_wait_swx_maa event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, aaa_log:safe(Data)]),
         {keep_state, Data, [postpone]};
 
 state_wait_swx_maa({call, From}, rx_swx_rtr, Data) ->
-        lager:info("ue_fsm state_wait_swx_maa event=rx_swx_rtr ~p~n", [Data]),
+        lager:info("ue_fsm state_wait_swx_maa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
         handle_swx_rtr_during_login(From, Data, fun() -> tx_access_auth_response(Data, {error, 5003}) end);
 
 state_wait_swx_maa({call, From}, Ev, Data) ->
@@ -1094,7 +1112,7 @@ state_wait_swx_saa(enter, _OldState, Data) ->
         {keep_state, Data};
 
 state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
-        lager:info("ue_fsm state_wait_swx_saa event=rx_swx_saa ~p, ~p~n", [Result, Data]),
+        lager:info("ue_fsm state_wait_swx_saa event=rx_swx_saa ~p, ~p~n", [aaa_log:safe(Result), aaa_log:safe(Data)]),
         case Result of
         {error, _SAType, SwxDiaRC} ->
                 %% e.g. DIAMETER_ERROR_USER_NO_NON_3GPP_SUBSCRIPTION (5450):
@@ -1128,11 +1146,11 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
 
 state_wait_swx_saa({call, _From}, {rx_s6b_aar, _SessionId, NAI, Apn, AgentInfoOpt, _VNIOpt, Mip6FeatureVectorOpt, _Pgw}, Data) ->
         lager:info("ue_fsm state_wait_swx_saa event=rx_s6b_aar postponed until access auth completes NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+                   [NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, aaa_log:safe(Data)]),
         {keep_state, Data, [postpone]};
 
 state_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
-        lager:info("ue_fsm state_wait_swx_saa event=rx_swx_rtr ~p~n", [Data]),
+        lager:info("ue_fsm state_wait_swx_saa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
         handle_swx_rtr_during_login(From, Data, fun() -> tx_access_login_rejected(Data, {error, 5003}) end);
 
 state_wait_swx_saa({call, From}, Ev, Data) ->
@@ -1151,13 +1169,13 @@ state_authenticated(enter, _OldState, Data) ->
 
 state_authenticated({call, {_Pid, _Tag} = From}, {rx_s6b_aar, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Pgw}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_s6b_aar SessionId=~p NAI=~p Apn=~p AgentInfo=~p Mip6FeatureVector=~p, ~p~n",
-                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, Data]),
+                   [SessionId, NAI, Apn, AgentInfoOpt, Mip6FeatureVectorOpt, aaa_log:safe(Data)]),
         handle_s6b_aar(From, SessionId, NAI, Apn, AgentInfoOpt, VNIOpt, Mip6FeatureVectorOpt, Pgw, Data);
 
 
 state_authenticated({call, From}, {rx_access_session_termination, AccessIf, SessionId}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_session_termination access_if=~p session_id=~p, ~p~n",
-                   [AccessIf, SessionId, Data]),
+                   [AccessIf, SessionId, aaa_log:safe(Data)]),
         case take_access_session(AccessIf, SessionId, Data) of
         error -> %% The access session is not active...
                 DiaRC = 5002, %% UNKNOWN_SESSION_ID
@@ -1168,7 +1186,7 @@ state_authenticated({call, From}, {rx_access_session_termination, AccessIf, Sess
 
 %% TS 29.273 9.1.2.3.3: release only the S6b session named by the STR.
 state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p, ~p~n", [SessionId, Data]),
+        lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p, ~p~n", [SessionId, aaa_log:safe(Data)]),
         case maps:take(SessionId, Data#ue_fsm_data.s6b_sessions) of
         error -> %% The S6b session is not active...
                 DiaRC = #epdg_dia_rc{result_code = 5002}, %% UNKNOWN_SESSION_ID
@@ -1197,7 +1215,7 @@ state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) -
 state_authenticated({call, _From}, {rx_access_auth_request, AccessIf, AccessType, _GatewayHost,
                                     _SessionId, _NAI, Apn, _PdpTypeNr, _EAP, _ExtraAVPs}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_auth_request access_if=~p access_type=~p apn=~p, ~p~n",
-                   [AccessIf, AccessType, Apn, Data]),
+                   [AccessIf, AccessType, Apn, aaa_log:safe(Data)]),
         {next_state, state_new, Data, [postpone]};
 
 state_authenticated({call, From}, {rx_swx_ppr, N3UAopt}, Data) ->
@@ -1207,25 +1225,25 @@ state_authenticated({call, From}, {rx_swx_ppr, N3UAopt}, Data) ->
 
 %% PPR received while an SWx answer was pending (already answered then).
 state_authenticated(internal, {rx_swx_ppr, N3UAopt}, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_swx_ppr (deferred), ~p~n", [Data]),
+        lager:info("ue_fsm state_authenticated event=rx_swx_ppr (deferred), ~p~n", [aaa_log:safe(Data)]),
         Data1 = store_ppr_user_data(N3UAopt, Data),
         handle_swx_ppr_authenticated(Data, Data1),
         {keep_state, Data1};
 
 state_authenticated({call, From}, {rx_access_reauth_answer, AccessIf, Result}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_reauth_answer access_if=~p result=~p, ~p~n",
-                   [AccessIf, Result, Data]),
+                   [AccessIf, aaa_log:safe(Result), aaa_log:safe(Data)]),
         %% SWx PPA was already answered immediately when PPR was received, nothing to do here.
         {keep_state, Data, [{reply,From,ok}]};
 
 state_authenticated({call, From}, {rx_access_auth_request_cmd, AccessIf}, Data) ->
         lager:info("ue_fsm state_authenticated event=rx_access_auth_request_cmd access_if=~p, ~p~n",
-                   [AccessIf, Data]),
+                   [AccessIf, aaa_log:safe(Data)]),
         %% answer is trnamsitted when returning ok:
         {keep_state, Data, [{reply,From,ok}]};
 
 state_authenticated({call, From}, {rx_s6b_raa, Result}, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_s6b_raa ~p, ~p~n", [Result, Data]),
+        lager:info("ue_fsm state_authenticated event=rx_s6b_raa ~p, ~p~n", [aaa_log:safe(Result), aaa_log:safe(Data)]),
         %% SWx PPA was already answered immediately when PPR was received, nothing to do here.
         {keep_state, Data, [{reply,From,ok}]};
 
@@ -1235,14 +1253,14 @@ state_authenticated({call, From}, {rx_access_auth_failure, SessionId}, Data) ->
         {keep_state, Data, [{reply,From,ok}]};
 
 state_authenticated({call, From}, rx_swx_rtr, Data) ->
-        lager:info("ue_fsm state_authenticated event=rx_swx_rtr ~p~n", [Data]),
+        lager:info("ue_fsm state_authenticated event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
         case {pgw_sess_active(Data), access_sess_active(Data)} of
         {true, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]};
         {false, _} -> {next_state, state_dereg_net_initiated_wait_s6b_asa, Data, [{reply,From,ok}]} %% TODO: proper state for s6b
         end;
 
 state_authenticated({call, From}, Ev, Data) ->
-        lager:info("ue_fsm state_authenticated: Unexpected call event ~p, ~p~n", [Ev, Data]),
+        lager:info("ue_fsm state_authenticated: Unexpected call event ~p, ~p~n", [aaa_log:safe(Ev), aaa_log:safe(Data)]),
         {keep_state, Data, [{reply,From,ok}]}.
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -1260,7 +1278,7 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                 DiaRC = dia_rc_from_swx_error(SwxDiaRC#epdg_dia_rc{aaa_server_name = undefined});
         {ok, SAType, ResInfo} -> DiaRC = #epdg_dia_rc{result_code = 2001, s6b_authz = ResInfo}
         end,
-        lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_saa SAType=~p ResulCode=~p, ~p~n", [SAType, DiaRC, Data]),
+        lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_saa SAType=~p ResulCode=~p, ~p~n", [SAType, aaa_log:safe(DiaRC), aaa_log:safe(Data)]),
         case SAType of
         ?'DIAMETER_CX_SERVER-ASSIGNMENT-TYPE_PGW_UPDATE' ->
                 %% back to state_new if the S6b AAR came during a login
@@ -1284,7 +1302,7 @@ state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
         end;
 
 state_authenticated_wait_swx_saa({call, From}, rx_swx_rtr, Data) ->
-    lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_rtr ~p~n", [Data]),
+    lager:info("ue_fsm state_authenticated_wait_swx_saa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
     %% We are already tearing down in an ordered manner, accept and do nothing.
     {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
 
@@ -1455,7 +1473,7 @@ handle_event_while_waiting_for_swx(State, From, Ev, Data) ->
                 {keep_state, Data, [{reply,From,ok}, {next_event, internal, Ev}]};
         refuse ->
                 lager:notice("ue_fsm ~p: Unexpected call event ~p while waiting for SWx answer, ~p~n",
-                             [State, Ev, Data]),
+                             [State, aaa_log:safe(Ev), aaa_log:safe(Data)]),
                 {keep_state, Data, [{reply,From,{error, unexpected_event}}]}
         end.
 
@@ -1493,7 +1511,7 @@ state_dereg_net_initiated_wait_s6b_asa(enter, _OldState, Data) ->
 
 state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, SessionId, Result}, Data) ->
         lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_s6b_asa SessionId=~p result=~p~n",
-                   [SessionId, Result]),
+                   [SessionId, aaa_log:safe(Result)]),
         Data1 = Data#ue_fsm_data{s6b_sessions = maps:remove(SessionId, Data#ue_fsm_data.s6b_sessions)},
         case pgw_sess_active(Data1) of
         false -> {next_state, state_dereg_net_initiated_wait_swm_asa, Data1, [{reply,From,ok}]};
@@ -1501,12 +1519,12 @@ state_dereg_net_initiated_wait_s6b_asa({call, From}, {rx_s6b_asa, SessionId, Res
         end;
 
 state_dereg_net_initiated_wait_s6b_asa({call, From}, rx_swx_rtr, Data) ->
-    lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_swx_rtr ~p~n", [Data]),
+    lager:info("ue_fsm state_dereg_net_initiated_wait_s6b_asa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
     %% We are already tearing down in an ordered manner, accept and do nothing.
     {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
 
 state_dereg_net_initiated_wait_s6b_asa({call, From}, Ev, Data) ->
-        lager:notice("ue_fsm state_dereg_net_initiated_wait_s6b_asa: Unexpected call event ~p, ~p~n", [Ev, Data]),
+        lager:notice("ue_fsm state_dereg_net_initiated_wait_s6b_asa: Unexpected call event ~p, ~p~n", [aaa_log:safe(Ev), aaa_log:safe(Data)]),
         {keep_state, Data, [{reply,From,ok}]};
 
 state_dereg_net_initiated_wait_s6b_asa(state_timeout, s6b_asa_timeout, Data) ->
@@ -1526,12 +1544,12 @@ state_dereg_net_initiated_wait_swm_asa({call, From}, {rx_access_abort_session_an
         {stop_and_reply, normal, [{reply,From,ok}], Data};
 
 state_dereg_net_initiated_wait_swm_asa({call, From}, rx_swx_rtr, Data) ->
-    lager:info("ue_fsm state_dereg_net_initiated_wait_swm_asa event=rx_swx_rtr ~p~n", [Data]),
+    lager:info("ue_fsm state_dereg_net_initiated_wait_swm_asa event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
     %% We are already tearing down in an ordered manner, accept and do nothing.
     {keep_state, Data, [{reply,From,{error,dereg_in_progress}}]};
 
 state_dereg_net_initiated_wait_swm_asa({call, From}, Ev, Data) ->
-        lager:notice("ue_fsm state_dereg_net_initiated_wait_swm_asa: Unexpected call event ~p, ~p~n", [Ev, Data]),
+        lager:notice("ue_fsm state_dereg_net_initiated_wait_swm_asa: Unexpected call event ~p, ~p~n", [aaa_log:safe(Ev), aaa_log:safe(Data)]),
         {keep_state, Data, [{reply,From,ok}]};
 
 state_dereg_net_initiated_wait_swm_asa(state_timeout, swm_asa_timeout, _Data) ->
@@ -2883,5 +2901,82 @@ login_stops_dereg_retries_test() ->
                 {state_authenticated, #ue_fsm_data{dereg_due = false, dereg_retries = 0}} = sys:get_state(Pid),
                 ?assertEqual(no_swx_call, expect_swx_call())
         end).
+
+%% No key material in logs and crash reports.
+secret() -> <<"SECRET-KEY-BYTES">>.
+
+secret_data() ->
+        Tuple = #epdg_auth_tuple{rand = secret(), autn = secret(), res = secret(), ik = secret(), ck = secret()},
+        (authenticated_data())#ue_fsm_data{access_auth_tuple = Tuple,
+                                            access_auth_keying_material = #{eap_msk => secret(), eap_emsk => secret()}}.
+
+has_secret(Text) ->
+        Bin = iolist_to_binary(Text),
+        %% as text and as a list of bytes, however the lines are broken
+        Bytes = lists:join(",", [integer_to_list(B) || <<B>> <= secret()]),
+        binary:match(Bin, secret()) =/= nomatch orelse
+                binary:match(re:replace(Bin, "\\s+", "", [global, {return, binary}]),
+                             iolist_to_binary(Bytes)) =/= nomatch.
+
+%% Formatted logger events during Fun.
+captured_log(Fun) ->
+        Test = self(),
+        ok = logger:add_handler(?MODULE, ?MODULE, #{level => all, config => #{pid => Test}}),
+        try Fun() after logger:remove_handler(?MODULE) end,
+        Collect = fun Loop(Acc) ->
+                receive {captured_log, Text} -> Loop([Text | Acc])
+                after 200 -> Acc
+                end
+        end,
+        iolist_to_binary(Collect([])).
+
+log(Event, #{config := #{pid := Pid}}) ->
+        Pid ! {captured_log, unicode:characters_to_binary(
+                                logger_formatter:format(Event, #{single_line => false}))}.
+
+crash(Event) ->
+        captured_log(fun() ->
+                {ok, Pid} = gen_statem:start(?MODULE, "311435300070580", []),
+                sys:replace_state(Pid, fun(_) -> {state_new, secret_data()} end),
+                Ref = monitor(process, Pid),
+                %% more messages in the mailbox, with keys
+                erlang:suspend_process(Pid),
+                spawn(fun() -> catch gen_statem:call(Pid, Event) end),
+                timer:sleep(50),
+                Pid ! {unread, secret()},
+                erlang:resume_process(Pid),
+                receive {'DOWN', Ref, process, Pid, Reason} ->
+                        ?assertEqual(false, has_secret(io_lib:format("~p", [Reason])))
+                after 2000 -> ?assert(false)
+                end
+        end).
+
+has_secret_finds_it_test() ->
+        ?assertEqual(true, has_secret(io_lib:format("~p", [secret_data()]))),
+        ?assertEqual(true, has_secret(io_lib:format("~w", [secret_data()]))).
+
+crash_report_has_no_keys_test() ->
+        %% no clause for this event: the arguments of state_new are in the report
+        Log = crash({rx_swx_maa, {ok, [(secret_data())#ue_fsm_data.access_auth_tuple]}}),
+        ?assertMatch({_, _}, binary:match(Log, <<"function_clause">>)),
+        ?assertEqual(false, has_secret(Log)).
+
+status_has_no_keys_test() ->
+        {ok, Pid} = gen_statem:start(?MODULE, "311435300070580", []),
+        sys:replace_state(Pid, fun(_) -> {state_new, secret_data()} end),
+        Status = io_lib:format("~p", [sys:get_status(Pid)]),
+        exit(Pid, kill),
+        ?assertEqual(false, has_secret(Status)).
+
+%% Every logging call that prints one of these has to go through aaa_log:safe/1.
+source_logs_no_raw_terms_test() ->
+        {ok, Src} = file:read_file(proplists:get_value(source, ?MODULE:module_info(compile))),
+        [Code | _] = binary:split(Src, <<"-ifdef(TEST).\n\neap_response">>),
+        {match, Calls} = re:run(Code, "lager:\\w+\\(.*?~n\",\\s*\\[(.*?)\\]\\)[,;.]?\\s*\n",
+                                [global, dotall, {capture, [1], binary}]),
+        ?assert(length(Calls) > 50),
+        Raw = [C || [C] <- Calls,
+                    re:run(C, "(?:^|[,\\s])(Data|Data1|Ev|Result|Reason|DiaRC)\\s*(?:,|$)") =/= nomatch],
+        ?assertEqual([], Raw).
 
 -endif.
