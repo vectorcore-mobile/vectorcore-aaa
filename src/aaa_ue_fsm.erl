@@ -87,8 +87,9 @@
 	        swm_sessions = #{}         :: map(),
 	        %% Access STR waiting for its SAR USER_DEREGISTRATION answer.
 	        str_pending                :: {swm | sta, SessionId :: term()} | undefined,
-	        %% The last session ended during a login: SAR USER_DEREGISTRATION is
-	        %% due if that login does not succeed.
+	        %% SAR USER_DEREGISTRATION is due if the login in progress does not
+	        %% succeed: the last session ended meanwhile, or the HSS registered
+	        %% the user for a login that the AAA then rejected.
 	        dereg_due = false          :: boolean(),
 	        access_auth_identity        :: binary() | undefined,
 	        access_auth_tuple          :: #epdg_auth_tuple{} | undefined,
@@ -339,7 +340,7 @@ login_failed(Data, Actions) ->
                                   access_auth_keying_material = #{}},
         case {any_sess_active(Data1), Data1#ue_fsm_data.dereg_due} of
         {true, _} ->
-                {next_state, state_authenticated, Data1, Actions};
+                {next_state, state_authenticated, Data1#ue_fsm_data{dereg_due = false}, Actions};
         {false, true} ->
                 lager:info("ue_fsm imsi=~p login not successful and no session left, deregistering~n",
                            [Data1#ue_fsm_data.imsi]),
@@ -1071,7 +1072,8 @@ state_wait_swx_saa({call, From}, {rx_swx_saa, Result}, Data) ->
                                 {next_state, state_authenticated, Data1, [{reply,From,ok}]};
                         {error, DiaRC} ->
                                 tx_access_auth_response(Data, {error, DiaRC}),
-                                login_failed(Data, [{reply,From,ok}])
+                                %% The HSS has registered the user for this login.
+                                login_failed(Data#ue_fsm_data{dereg_due = true}, [{reply,From,ok}])
                         end;
                 _ ->
                         tx_access_auth_complete_response(Data, {ok, ResInfo}),
@@ -2689,5 +2691,51 @@ auth_failure_while_waiting_for_swx_is_ignored_test() ->
                       StateFun({call, From}, {rx_access_auth_failure, "sess;1"}, Data))
          || StateFun <- [fun state_wait_swx_maa/3, fun state_wait_swx_saa/3,
                          fun state_authenticated_wait_swx_saa/3]].
+
+%% The HSS accepted the login (SAA success) but its APN is not authorized.
+rejected_after_registration(Data) ->
+        From = {self(), make_ref()},
+        Result = state_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 1, #{non_3gpp_user_data => []}}}, Data),
+        ?assertEqual({dea_auth_resp, "311435300070580", {error, 5003}}, expect_swm_call()),
+        Result.
+
+apn_rejected_after_registration_deregisters_test() ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                Data = (swm_login_data())#ue_fsm_data{swm_sessions = #{}},
+                {next_state, state_authenticated_wait_swx_saa, Data1, _} = rejected_after_registration(Data),
+                ?assertMatch({sar, {"311435300070580", 5, _, [], #{}}}, expect_swx_call()),
+                ?assertEqual(false, Data1#ue_fsm_data.dereg_due),
+                From = {self(), make_ref()},
+                {next_state, state_new, Data2, _} =
+                        state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 5, #{}}}, Data1),
+                ?assertEqual(false, any_sess_active(Data2)),
+                ?assertEqual(no_swm_call, expect_swm_call()),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end) end).
+
+apn_rejected_after_registration_with_live_session_test() ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                %% SWm session live, S6b session live
+                [begin
+                        {next_state, state_authenticated, Data1, _} = rejected_after_registration(Data),
+                        ?assertEqual(false, Data1#ue_fsm_data.dereg_due),
+                        ?assertEqual(no_swx_call, expect_swx_call())
+                 end || Data <- [swm_login_data(),
+                                 (swm_login_data())#ue_fsm_data{swm_sessions = #{},
+                                                                s6b_sessions = #{"s6b;1" => ims_session()}}]]
+        end) end).
+
+%% The HSS itself rejected the login: nothing to deregister.
+login_rejected_by_hss_does_not_deregister_test() ->
+        with_fake_swx(fun() -> with_fake_swm(fun() ->
+                From = {self(), make_ref()},
+                Data = (swm_login_data())#ue_fsm_data{swm_sessions = #{}},
+                {next_state, state_new, _, _} =
+                        state_wait_swx_saa({call, From},
+                                           {rx_swx_saa, {error, 1, #epdg_dia_rc{vendor_id = 10415, result_code = 5450}}},
+                                           Data),
+                ?assertMatch({dea_auth_resp, _, {error, _}}, expect_swm_call()),
+                ?assertEqual(no_swx_call, expect_swx_call())
+        end) end).
 
 -endif.
