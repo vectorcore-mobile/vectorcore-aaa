@@ -453,16 +453,16 @@ validation_network_name(_) ->
 log_challenge_build(aka, _EapId, _Identity, _Rand, _Autn, _XRes, _CK, _IK,
 		    _KAut, _MethodAttrs, _MacInputLen, _Mac) ->
 	ok;
-log_challenge_build(Method, EapId, Identity, Rand, Autn, XRes, CK, IK,
-		    KAut, MethodAttrs, MacInputLen, Mac) ->
+log_challenge_build(Method, EapId, Identity, _Rand, _Autn, XRes, CK, IK,
+		    KAut, MethodAttrs, MacInputLen, _Mac) ->
 	lager:info("eap_aka_prime: challenge build eap_identifier=~p raw_identity=~p "
-		   "normalized_imsi=~p kdf_input=~p rand_hex=~p autn_hex=~p "
+		   "normalized_imsi=~p kdf_input=~p "
 		   "xres_len=~p ck_len=~p ik_len=~p key_source=~p "
-		   "k_aut_len=~p mac_input_len=~p at_mac_hex=~p kdf_attrs_hex=~p~n",
+		   "k_aut_len=~p mac_input_len=~p kdf_attrs_hex=~p~n",
 		   [EapId, identity_binary(Identity), normalized_imsi_for_log(Identity),
-		    validation_network_name(Method), hex(Rand), hex(Autn),
+		    validation_network_name(Method),
 		    binary_len(XRes), byte_size(CK), byte_size(IK), key_source(Method),
-		    byte_size(KAut), MacInputLen, hex(Mac), hex(MethodAttrs)]).
+		    byte_size(KAut), MacInputLen, hex(MethodAttrs)]).
 
 key_source({aka_prime, _}) ->
 	hss_returned_ck_prime_ik_prime;
@@ -476,13 +476,8 @@ auth_scheme(aka) ->
 auth_scheme(_) ->
 	<<"EAP-AKA'">>.
 
-normalized_imsi_for_log(Identity0) ->
-	Identity = identity_binary(Identity0),
-	case binary:split(Identity, <<"@">>) of
-	[<<$6, Imsi/binary>>, _Realm] -> Imsi;
-	[Imsi, _Realm] -> Imsi;
-	_ -> Identity
-	end.
+normalized_imsi_for_log(Identity) ->
+	conv:login_imsi(identity_binary(Identity)).
 
 hex(Bin) when is_binary(Bin) ->
 	list_to_binary([io_lib:format("~2.16.0B", [Byte]) || <<Byte>> <= Bin]);

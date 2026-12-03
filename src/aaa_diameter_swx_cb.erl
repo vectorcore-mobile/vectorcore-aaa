@@ -64,7 +64,10 @@ pick_peer([Peer | _], _, _SvcName, _State, _ExtraPars) ->
     {ok, Peer}.
 
 %% prepare_request/3
-prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
+prepare_request(Packet, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_prepare_request(Packet, SvcName, Peer) end).
+
+do_prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
   when is_list(Avps) ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
     {send,
@@ -75,7 +78,10 @@ prepare_request(#diameter_packet{msg = [ T | Avps ]}, _, {_, Caps})
       {'Destination-Realm', DR}
       | Avps]}.
 % TODO: is there a simple way to capture all the following requests?
-prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
+prepare_request(Packet, SvcName, Peer, Extra) ->
+    aaa_log:guard(fun() -> do_prepare_request(Packet, SvcName, Peer, Extra) end).
+
+do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
 		when is_record(Req, 'MAR') ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'MAR'{'Origin-Host' = OH,
@@ -84,14 +90,14 @@ prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
                'Destination-Realm' = DR},
 	{send, Msg};
 %% prepare_request/4
-prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
+do_prepare_request(#diameter_packet{msg = Req}, _, {_, Caps}, _ExtraPars)
 		when is_record(Req, 'SAR') ->
     #diameter_caps{origin_host = {OH, DH}, origin_realm = {OR, DR}} = Caps,
 	Msg = Req#'SAR'{'Origin-Host' = OH,
                'Origin-Realm' = OR,
                'Destination-Host' = [DH],
                'Destination-Realm' = DR},
-    lager:debug("SWx prepare_request: ~p~n", [Msg]),
+    lager:debug("SWx prepare_request: ~p~n", [aaa_log:safe(Msg)]),
 	{send, Msg}.
 
 %% prepare_retransmit/3
@@ -105,8 +111,11 @@ prepare_retransmit(Packet, SvcName, Peer, ExtraPars) ->
 %% handle_request/3
 
 %% 3GPP TS 29.273 8.2.2.2 HSS Initiated Update of User Profile Procedure
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'PPR') ->
-    lager:info("SWx Rx PPR from ~p: ~p~n", [Caps, Req]),
+handle_request(Packet, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_handle_request(Packet, SvcName, Peer) end).
+
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'PPR') ->
+    lager:info("SWx Rx PPR from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
     #diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
     #'PPR'{'Session-Id' = SessionId,
            'Vendor-Specific-Application-Id' = VendorAppId,
@@ -115,8 +124,7 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
            'Non-3GPP-User-Data' = N3UAopt} = Req,
     case aaa_ue_fsm:get_pid_by_imsi(Imsi) of
         Pid when is_pid(Pid) ->
-            PGWAddresses = parse_pgw_addr_from_N3UA(N3UAopt),
-            aaa_ue_fsm:ev_rx_swx_ppr(Pid, {PGWAddresses}),
+            aaa_ue_fsm:ev_rx_swx_ppr(Pid, N3UAopt),
             Res = 2001, %% Success
             ERes = [];
         undefined ->
@@ -132,12 +140,12 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
                   'Auth-Session-State' = AuthSessState,
                   'Origin-Host' = OH,
                   'Origin-Realm' = OR},
-    lager:info("SWx Tx to ~p: ~p~n", [Caps, Resp]),
+    lager:info("SWx Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
     {reply, Resp};
 
 %% 3GPP TS 29.273 8.2.2.4 Network Initiated De-Registration by HSS Procedure
-handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'RTR') ->
-    lager:info("SWx Rx RTR from ~p: ~p~n", [Caps, Req]),
+do_handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) when is_record(Req, 'RTR') ->
+    lager:info("SWx Rx RTR from ~p: ~p~n", [Caps, aaa_log:safe(Req)]),
     #diameter_caps{origin_host = {OH,_}, origin_realm = {OR,_}} = Caps,
     #'RTR'{'Session-Id' = SessionId,
            'Vendor-Specific-Application-Id' = VendorAppId,
@@ -182,19 +190,26 @@ handle_request(#diameter_packet{msg = Req, errors = []}, _SvcName, {_, Caps}) wh
                   'Auth-Session-State' = AuthSessState,
                   'Origin-Host' = OH,
                   'Origin-Realm' = OR},
-    lager:info("SWx Tx to ~p: ~p~n", [Caps, Resp]),
+    lager:info("SWx Tx to ~p: ~p~n", [Caps, aaa_log:safe(Resp)]),
     {reply, Resp};
 
-handle_request(Msg, _SvcName, Peer) ->
-    lager:error("SWx Rx unexpected msg from ~p: ~p~n", [Peer, Msg]),
+do_handle_request(Msg, _SvcName, Peer) ->
+    lager:error("SWx Rx unexpected msg from ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
     erlang:error({unexpected, ?MODULE, ?LINE}).
 
 %% handle_answer/4
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'MAA')  ->
-    lager:info("SWx Rx MAA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
+handle_answer(Packet, Request, SvcName, Peer, ReqPid) ->
+    aaa_log:guard(fun() -> do_handle_answer(Packet, Request, SvcName, Peer, ReqPid) end).
+
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'MAA')  ->
+    lager:info("SWx Rx MAA ~p: ~p/ Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     #'MAA'{'Result-Code' = ResultCodeOpt,
-           'Experimental-Result' = ExperimentalResultOpt} = Msg,
-    DiaRC = parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+           'Experimental-Result' = ExperimentalResultOpt,
+           'User-Name' = UserName,
+           '3GPP-AAA-Server-Name' = AAAServerNameOpt} = Msg,
+    DiaRC = with_aaa_server_name('MAA', UserName,
+                                 parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+                                 AAAServerNameOpt),
     case conv:dia_rc_success(DiaRC) of
     ok ->
         #'MAA'{'SIP-Auth-Data-Item' = SipAuthTuples} = Msg,
@@ -205,52 +220,102 @@ handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, 
     end,
     {ok, Msg};
 
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'SAA')  ->
-    lager:info("SWx Rx SAA ~p: ~p/ Errors ~p ~n", [Peer, Msg, Errors]),
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, Request, _SvcName, Peer, ReqPid) when is_record(Msg, 'SAA')  ->
+    lager:info("SWx Rx SAA ~p: ~p/ Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     % Recover fields from originating request:
     #'SAR'{'Server-Assignment-Type' = SAType} = Request,
     % Retrieve fields from answer:
     #'SAA'{'Result-Code' = ResultCodeOpt,
-           'Experimental-Result' = ExperimentalResultOpt} = Msg,
-    DiaRC = parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+           'Experimental-Result' = ExperimentalResultOpt,
+           'User-Name' = UserName,
+           '3GPP-AAA-Server-Name' = AAAServerNameOpt} = Msg,
+    DiaRC = with_aaa_server_name('SAA', UserName,
+                                 parse_epdg_dia_rc(ResultCodeOpt, ExperimentalResultOpt),
+                                 AAAServerNameOpt),
     case conv:dia_rc_success(DiaRC) of
     ok ->
+        %% The PGW identities are in the APN-Configurations of the user data
+        %% (per APN, MIP-Home-Agent-Address and/or -Host).
         #'SAA'{'Non-3GPP-User-Data' = N3UA} = Msg,
-        PGWAddresses = parse_pgw_addr_from_N3UA(N3UA),
-        ResInfo0 = #{non_3gpp_user_data => N3UA},
-        ResInfo = case PGWAddresses of
-        undefined -> ResInfo0;
-        _ -> maps:put(pgw_address_list, PGWAddresses, ResInfo0)
-        end,
-        aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {ok, SAType, ResInfo});
+        aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {ok, SAType, #{non_3gpp_user_data => N3UA}});
     _ ->
         aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {error, SAType, DiaRC})
     end,
     {ok, Msg}.
 
-handle_answer(#diameter_packet{msg = Msg, errors = []}, _Request, _SvcName, Peer) ->
-    lager:info("SWx Rx ~p: ~p~n", [Peer, Msg]),
+handle_answer(Packet, Request, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_handle_answer(Packet, Request, SvcName, Peer) end).
+
+do_handle_answer(#diameter_packet{msg = Msg, errors = []}, _Request, _SvcName, Peer) ->
+    lager:info("SWx Rx ~p: ~p~n", [Peer, aaa_log:safe(Msg)]),
     {ok, Msg};
 
-handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer) ->
-    lager:info("SWx Rx ~p: ~p / Errors ~p ~n", [Peer, Msg, Errors]),
+do_handle_answer(#diameter_packet{msg = Msg, errors = Errors}, _Request, _SvcName, Peer) ->
+    lager:info("SWx Rx ~p: ~p / Errors ~p ~n", [Peer, aaa_log:safe(Msg), aaa_log:safe(Errors)]),
     {error, Errors}.
 
 %% handle_error/4
-handle_error(Reason, Request, _SvcName, _Peer) when is_list(Request) ->
-    lager:error("SWx error: ~p~n", [Reason]),
+handle_error(Reason, Request, SvcName, Peer) ->
+    aaa_log:guard(fun() -> do_handle_error(Reason, Request, SvcName, Peer) end).
+
+do_handle_error(Reason, Request, _SvcName, _Peer) when is_list(Request) ->
+    lager:error("SWx error: ~p~n", [aaa_log:safe(Reason)]),
     {error, Reason};
-handle_error(Reason, _Request, _SvcName, _Peer) ->
-    lager:error("SWx error: ~p~n", [Reason]),
+do_handle_error(Reason, _Request, _SvcName, _Peer) ->
+    lager:error("SWx error: ~p~n", [aaa_log:safe(Reason)]),
     {error, Reason}.
 %% handle_error/5
-handle_error(Reason, _Request, _SvcName, _Peer, ExtraPars) ->
-    lager:error("SWx error: ~p, ExtraPars: ~p~n", [Reason, ExtraPars]),
+%% Called instead of handle_answer/5 when a MAR/SAR sent with diameter:call
+%% (detach) gets no answer (timeout, failover, peer gone). The UE FSM that sent
+%% it is waiting for the answer, so hand it a failure; otherwise it would wait
+%% forever, with every request postponed behind it.
+handle_error(Reason, Request, SvcName, Peer, ReqPid) ->
+    aaa_log:guard(fun() -> do_handle_error(Reason, Request, SvcName, Peer, ReqPid) end).
+
+do_handle_error(Reason, Request, _SvcName, _Peer, ReqPid) ->
+    lager:error("SWx error: ~p, request ~p, ReqPid: ~p~n", [aaa_log:safe(Reason), request_name(Request), ReqPid]),
+    notify_fsm_no_answer(request_msg(Request), ReqPid),
     {error, Reason}.
 
 %% ------------------------------------------------------------------
 %% Internal Function Definitions
 %% ------------------------------------------------------------------
+
+request_msg(#diameter_packet{msg = Msg}) -> Msg;
+request_msg(Msg) -> Msg.
+
+request_name(Request) ->
+    case request_msg(Request) of
+    Msg when is_tuple(Msg) -> element(1, Msg);
+    Msg -> Msg
+    end.
+
+%% DIAMETER_UNABLE_TO_COMPLY: the HSS could not be reached, nothing more specific is known.
+no_answer_dia_rc() ->
+    #epdg_dia_rc{vendor_id = undefined, result_code = 5012}.
+
+notify_fsm_no_answer(#'MAR'{}, ReqPid) when is_pid(ReqPid) ->
+    aaa_ue_fsm:ev_rx_swx_maa(ReqPid, {error, no_answer_dia_rc()});
+notify_fsm_no_answer(#'SAR'{'Server-Assignment-Type' = SAType}, ReqPid) when is_pid(ReqPid) ->
+    aaa_ue_fsm:ev_rx_swx_saa(ReqPid, {error, SAType, no_answer_dia_rc()});
+notify_fsm_no_answer(_Msg, _ReqPid) ->
+    ok.
+
+%% TS 29.273 8.1.2.1.2 / 8.1.2.2.2.2: when another AAA server is registered
+%% for the user, the HSS answers DIAMETER_ERROR_IDENTITY_ALREADY_REGISTERED
+%% with that AAA in 3GPP-AAA-Server-Name. Keep it so the access request can be
+%% redirected there (7.1.2.1.1 SWm, 5.1.2.1.1 STa, 9.1.2.2.3 S6b).
+with_aaa_server_name(_Cmd, _UserName, DiaRC, []) ->
+    DiaRC;
+with_aaa_server_name(Cmd, UserName, #epdg_dia_rc{result_code = RC} = DiaRC, [Name]) ->
+    case conv:dia_rc_success(DiaRC) of
+    ok ->
+        DiaRC;
+    _ ->
+        lager:error("SWx ~p: HSS rejected user=~p result_code=~p: another AAA server is "
+                    "registered for the user aaa_server_name=~p~n", [Cmd, UserName, RC, Name]),
+        DiaRC#epdg_dia_rc{aaa_server_name = Name}
+    end.
 
 parse_epdg_dia_rc([], []) ->
     #epdg_dia_rc{vendor_id = undefined, result_code = 2001 };
@@ -266,8 +331,6 @@ dia_sip2epdg_auth_tuple(#'SIP-Auth-Data-Item'{'SIP-Authenticate' = [Authenticate
                                               'SIP-Authorization' = [Authorization],
                                               'Confidentiality-Key' = [CKey],
                                               'Integrity-Key' = [IKey]}) ->
-    lager:info("dia_sip2gsup: auth ~p authz ~p ~n", [Authenticate, Authorization]),
-    lager:info("  rand ~p autn ~p ~n", [lists:sublist(Authenticate, 1, 16), lists:sublist(Authenticate, 17, 16)]),
     #epdg_auth_tuple{
         rand = list_to_binary(lists:sublist(Authenticate, 1, 16)),
         autn = list_to_binary(lists:sublist(Authenticate, 17, 16)),
@@ -276,24 +339,3 @@ dia_sip2epdg_auth_tuple(#'SIP-Auth-Data-Item'{'SIP-Authenticate' = [Authenticate
         ck =list_to_binary(CKey)
     }.
 
-parse_pgw_addr_from_MIP6_Agent_Info([]) ->
-    undefined;
-parse_pgw_addr_from_MIP6_Agent_Info([AgentInfo]) ->
-    #'MIP6-Agent-Info'{'MIP-Home-Agent-Address' = AgentAddrOpt} = AgentInfo,
-    case AgentAddrOpt of
-    [] -> undefined;
-    Res -> Res
-    end.
-parse_pgw_addr_from_APN_Configuration([]) ->
-    undefined;
-parse_pgw_addr_from_APN_Configuration([Head | Tail] = _ApnConfigs) ->
-    #'APN-Configuration'{'MIP6-Agent-Info' = AgentInfoOpt} = Head,
-    case parse_pgw_addr_from_MIP6_Agent_Info(AgentInfoOpt) of
-    undefined -> parse_pgw_addr_from_APN_Configuration(Tail);
-    Res -> Res
-    end.
-parse_pgw_addr_from_N3UA([]) ->
-    undefined;
-parse_pgw_addr_from_N3UA([N3UA]) ->
-    #'Non-3GPP-User-Data'{'APN-Configuration' = ApnConfigs} = N3UA,
-    parse_pgw_addr_from_APN_Configuration(ApnConfigs).

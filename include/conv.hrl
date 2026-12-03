@@ -37,7 +37,10 @@
 -record(epdg_dia_rc, {
         vendor_id      :: non_neg_integer(), %% or undefined if Result-Code
         result_code    :: non_neg_integer(),
-        s6b_authz = #{} :: map()
+        s6b_authz = #{} :: map(),
+        %% SWx 3GPP-AAA-Server-Name from the HSS: the AAA on record for the
+        %% user (with DIAMETER_ERROR_IDENTITY_ALREADY_REGISTERED, 5005).
+        aaa_server_name = undefined :: undefined | binary() | string()
 }).
 
 -record(epdg_eua, {

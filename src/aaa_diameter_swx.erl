@@ -49,10 +49,13 @@
 -export([start/0, stop/0, terminate/2]).
 %% gen_server Function Exports
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export([code_change/3]).
+-export([code_change/3, format_status/1]).
 -export([multimedia_auth_request/6, multimedia_auth_request/7]).
--export([server_assignment_request/4]).
+-export([server_assignment_request/4, server_assignment_request/5]).
 -export([test/0, test/1]).
+-ifdef(TEST).
+-export([build_sar/6]).
+-endif.
 
 %% Diameter Application Definitions
 -define(SERVER, ?MODULE).
@@ -118,6 +121,8 @@ start_link() ->
     gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
 
 init([]) ->
+    %% No messages in crash reports: they carry key material.
+    process_flag(sensitive, true),
     TxTimer = application:get_env(?ENV_APP_NAME, dia_swx_transmit_timer, ?ENV_DEFAULT_DIAMETER_TRANSMIT_TIMER_MS),
     {ok, #swx_state{tx_timeout = TxTimer}}.
 
@@ -136,14 +141,22 @@ multimedia_auth_request(IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, Authoriz
                                  AuthContextOpt}}).
 % APN is optional and should be []
 server_assignment_request(IMSI, Type, APN, AgentInfoOpt) ->
+    server_assignment_request(IMSI, Type, APN, AgentInfoOpt, #{}).
+
+% Extra: optional AVPs for SAR PGW_UPDATE (TS 29.273 8.1.2.2.2.1):
+%   visited_network_identifier => [VNI], context_identifier => [Id]
+server_assignment_request(IMSI, Type, APN, AgentInfoOpt, Extra) ->
     gen_server:call(?SERVER,
-                          {sar, {IMSI, Type, APN, AgentInfoOpt}}).
+                          {sar, {IMSI, Type, APN, AgentInfoOpt, Extra}}).
 
 % AuthorizationOpt becomes SIP-Authorization: [] for a normal authentication,
 % RAND || AUTS (30 bytes) for a re-synchronisation (TS 29.273 clause 8.2.2.1);
 % see aaa_ue_fsm:swx_sip_authorization/2.
 
-handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt}}, {Pid, _Tag} = _From, State) ->
+handle_call(Request, From, State) ->
+    aaa_log:guard(fun() -> do_handle_call(Request, From, State) end).
+
+do_handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt}}, {Pid, _Tag} = _From, State) ->
     SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, origin_host, ?ENV_DEFAULT_ORIG_HOST)),
     % RFC 4005 6.11.1 Framed-IP-Address AVP:
     % "0xFFFFFFFE indicates that the NAS should select an address for the user
@@ -184,46 +197,43 @@ handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, Authorization
                  'SIP-Number-Auth-Items' = NumAuthItems,
                  'RAT-Type' = RAT
                 },
-    lager:debug("Swx Tx MAR: ~p~n", [MAR]),
+    lager:debug("Swx Tx MAR: ~p~n", [aaa_log:safe(MAR)]),
     Ret = diameter_call(MAR, Pid, State),
     case Ret of
         ok ->
             {reply, ok, State};
         {error, Err} ->
-            lager:error("Error: ~w~n", [Err]),
+            lager:error("Error: ~w~n", [aaa_log:safe(Err)]),
             {reply, {error, Err}, State}
     end;
 
-handle_call({sar, {IMSI, Type, APN, AgentInfoOpt}}, {Pid, _Tag} = _From, State) ->
-    lager:debug("SWx Tx SAR Imsi=~p Type=~p APN=~p AgentInfoOpt=~p ~n", [IMSI, Type, APN, AgentInfoOpt]),
+do_handle_call({sar, {IMSI, Type, APN, AgentInfoOpt, Extra}}, {Pid, _Tag} = _From, State) ->
+    lager:debug("SWx Tx SAR Imsi=~p Type=~p APN=~p AgentInfoOpt=~p Extra=~p~n", [IMSI, Type, APN, AgentInfoOpt, Extra]),
     SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, origin_host, ?ENV_DEFAULT_ORIG_HOST)),
-    SAR = #'SAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
-                    'Vendor-Id'           = ?VENDOR_ID_3GPP,
-                    'Auth-Application-Id' = [?DIAMETER_APP_ID_SWX]},
-                 'Session-Id' = SessionId,
-                 'User-Name' = IMSI,
-                 'Auth-Session-State' = 1,
-                 'Server-Assignment-Type' = Type,
-                 'Service-Selection' = [APN],
-                 'MIP6-Agent-Info' = AgentInfoOpt
-                },
+    SAR = build_sar(SessionId, IMSI, Type, APN, AgentInfoOpt, Extra),
     Ret = diameter_call(SAR, Pid, State),
     case Ret of
         ok ->
             {reply, ok, State};
         {error, Err} ->
-            lager:error("Error: ~w~n", [Err]),
+            lager:error("Error: ~w~n", [aaa_log:safe(Err)]),
             {reply, {error, Err}, State}
     end.
 
 %% @callback gen_server
-handle_cast(stop, State) ->
+handle_cast(Request, State) ->
+    aaa_log:guard(fun() -> do_handle_cast(Request, State) end).
+
+do_handle_cast(stop, State) ->
     {stop, normal, State};
-handle_cast(_Req, State) ->
+do_handle_cast(_Req, State) ->
     {noreply, State}.
 
 %% @callback gen_server
-handle_info(_Info, State) ->
+handle_info(Info, State) ->
+    aaa_log:guard(fun() -> do_handle_info(Info, State) end).
+
+do_handle_info(_Info, State) ->
     {noreply, State}.
 
 %% @callback gen_server
@@ -231,6 +241,10 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 %% @callback gen_server
+%% Crash reports and sys:get_status/1.
+format_status(Status) ->
+    aaa_log:format_status(Status).
+
 terminate(normal, _State) ->
     diameter:stop_service(?SVC_NAME),
     ok;
@@ -244,6 +258,27 @@ terminate(_Reason, _State) ->
 %% ------------------------------------------------------------------
 %% Internal Function Definitions
 %% ------------------------------------------------------------------
+
+%% Service-Selection, MIP6-Agent-Info, Visited-Network-Identifier and
+%% Context-Identifier are defined for SAR PGW_UPDATE only
+%% (TS 29.273 8.1.2.2.2.1 Table /1); other types carry none of them.
+build_sar(SessionId, IMSI, Type, APN, AgentInfoOpt, Extra) ->
+    SAR = #'SAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
+                    'Vendor-Id'           = ?VENDOR_ID_3GPP,
+                    'Auth-Application-Id' = [?DIAMETER_APP_ID_SWX]},
+                 'Session-Id' = SessionId,
+                 'User-Name' = IMSI,
+                 'Auth-Session-State' = 1,
+                 'Server-Assignment-Type' = Type},
+    case Type of
+    ?'SERVER-ASSIGNMENT-TYPE_PGW_UPDATE' ->
+        SAR#'SAR'{'Service-Selection' = [APN],
+                  'MIP6-Agent-Info' = AgentInfoOpt,
+                  'Visited-Network-Identifier' = maps:get(visited_network_identifier, Extra, []),
+                  'Context-Identifier' = maps:get(context_identifier, Extra, [])};
+    _ ->
+        SAR
+    end.
 
 diameter_call(Msg, Pid, State) ->
     diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, [{extra, [Pid]},
